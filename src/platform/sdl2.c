@@ -1119,6 +1119,9 @@ void ProcessEvents(void)
             case SDLK_F5:
                 gRtCombatDebugRequest = TRUE;
                 break;
+            case SDLK_F6:
+                gRtCombatArenaDebugRequest = TRUE;
+                break;
             case SDLK_F12:
             {
                 static int sShotNum;

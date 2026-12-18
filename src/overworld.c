@@ -1470,7 +1470,17 @@ static void DoCB1_Overworld(u16 newKeys, u16 heldKeys)
 void CB1_Overworld(void)
 {
     if (gMain.callback2 == CB2_Overworld)
-        DoCB1_Overworld(gMain.newKeys, gMain.heldKeys);
+    {
+        u16 newKeys = gMain.newKeys, heldKeys = gMain.heldKeys;
+        // in a real-time fight the D-pad steers your Pokemon and B runs;
+        // the player stays where they are
+        if (RtCombat_IsControllingMon())
+        {
+            newKeys &= ~(DPAD_ANY | A_BUTTON | B_BUTTON);
+            heldKeys &= ~(DPAD_ANY | A_BUTTON | B_BUTTON);
+        }
+        DoCB1_Overworld(newKeys, heldKeys);
+    }
 }
 
 static void OverworldBasic(void)

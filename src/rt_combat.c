@@ -1,10 +1,14 @@
 #include "global.h"
 #include <stdio.h>
 char *getenv(const char *name);
+int atoi(const char *str);
 #include "rt_combat.h"
 #include "battle.h"
 #include "battle_anim.h"
 #include "battle_main.h"
+#include "battle_setup.h"
+#include "battle_transition.h"
+#include "bg.h"
 #include "data.h"
 #include "decompress.h"
 #include "event_data.h"
@@ -13,14 +17,17 @@ char *getenv(const char *name);
 #include "field_screen_effect.h"
 #include "field_weather.h"
 #include "fieldmap.h"
+#include "gpu_regs.h"
 #include "main.h"
 #include "menu.h"
+#include "money.h"
 #include "overworld.h"
 #include "palette.h"
 #include "pokedex.h"
 #include "pokemon.h"
 #include "pokemon_icon.h"
 #include "random.h"
+#include "scanline_effect.h"
 #include "safari_zone.h"
 #include "script.h"
 #include "sound.h"
@@ -29,6 +36,9 @@ char *getenv(const char *name);
 #include "text.h"
 #include "window.h"
 #include "constants/battle_anim.h"
+#include "constants/event_object_movement.h"
+#include "constants/event_objects.h"
+#include "constants/opponents.h"
 #include "constants/battle_move_effects.h"
 #include "constants/flags.h"
 #include "constants/maps.h"
@@ -38,6 +48,8 @@ char *getenv(const char *name);
 #include "constants/songs.h"
 #include "constants/species.h"
 #include "data/rt_minisprites.h"
+#include "data/rt_arenas.h"
+#include "constants/trainers.h"
 
 // Positions are in the overworld sprite frame (the one object event sprites
 // live in; screen = sprite.x + gSpriteCoordOffsetX), in 1/16 pixel units.
@@ -82,6 +94,8 @@ enum {
     COL_COOLDOWN,
     COL_BAR_BG,
     COL_BORDER,
+    COL_PANEL_HI,
+    COL_DRAIN,
 };
 
 enum {
@@ -121,6 +135,8 @@ struct RtcActor
     u8 dir;         // DIR_SOUTH/NORTH/WEST/EAST
     u8 fmnSize;     // 32 or 64
     u8 shownFrame;
+    u8 kbTimer;     // knockback when hit (visual)
+    s32 kbDx, kbDy;
 };
 
 struct RtcProjectile
@@ -141,6 +157,7 @@ struct RtcFxTag
 };
 
 bool8 gRtCombatDebugRequest;
+bool8 gRtCombatArenaDebugRequest;
 
 static u8 sCombatState;
 static u8 sAiState;
@@ -169,6 +186,22 @@ static bool8 sHudShown;
 static bool8 sHudDirty;
 static bool8 sViewBuilt;
 static u8 sHudTick;
+static u16 sShownHp[2];         // HP the bars show; drains toward the real value
+static u8 sReadyFlash[MAX_MON_MOVES];
+
+// Boss arenas (gym leaders, rivals, Elite Four...): a screen of their own
+static bool8 sArena;
+static u8 sArenaPhase;
+static u8 sArenaId;
+static u16 sArenaTrainerId;
+static u8 sArenaEnemyIndex;
+static u16 sArenaTimer;
+static u16 sOpponentGfxId;
+static u8 sOpponentSpriteId = SPRITE_NONE;
+static u8 sPlayerSpriteId = SPRITE_NONE;
+static u8 sSpeechWindowId = WINDOW_NONE;
+static u8 sShake;
+static u16 sArenaTilemap[32 * 32];
 
 static const u16 sHudPalette[16] =
 {
@@ -184,6 +217,8 @@ static const u16 sHudPalette[16] =
     [COL_COOLDOWN] = RGB(9, 11, 21),
     [COL_BAR_BG]   = RGB(11, 11, 13),
     [COL_BORDER]   = RGB(16, 18, 26),
+    [COL_PANEL_HI] = RGB(7, 9, 17),
+    [COL_DRAIN]    = RGB(31, 24, 20),
 };
 
 static const u8 sTextColors[3] = {TEXT_COLOR_TRANSPARENT, COL_WHITE, COL_SHADOW};
@@ -231,13 +266,25 @@ static const u8 sText_Bang[] = _("!");
 static const u8 sText_Slash[] = _("/");
 static const u8 sText_PP[] = _("PP");
 static const u8 sText_Dash[] = _("-");
+static const u8 sText_Foe[] = _("Foe ");
+static const u8 sText_WantsToBattle[] = _(" wants to battle!");
+static const u8 sText_SentOut[] = _(" sent out ");
+static const u8 sText_Defeated[] = _("You defeated ");
+static const u8 sText_GotMoney[] = _("You got ¥");
+static const u8 sText_ForWinning[] = _(" for winning!");
+static const u8 sText_Space[] = _(" ");
+static const u8 sText_Fight[] = _("Ready... FIGHT!");
 
 static const struct OamData sOam8 = {.shape = SPRITE_SHAPE(8x8), .size = SPRITE_SIZE(8x8)};
 static const struct OamData sOam16 = {.shape = SPRITE_SHAPE(16x16), .size = SPRITE_SIZE(16x16)};
 static const struct OamData sOam32 = {.shape = SPRITE_SHAPE(32x32), .size = SPRITE_SIZE(32x32)};
 static const struct OamData sOam64 = {.shape = SPRITE_SHAPE(64x64), .size = SPRITE_SIZE(64x64)};
+static const struct OamData sOam8x16 = {.shape = SPRITE_SHAPE(8x16), .size = SPRITE_SIZE(8x16)};
 
 static void DestroyView(void);
+static void UpdateControlledAlly(void);
+static void DoDebugArena(u8 arena);
+static u8 sDebugArenaNext;
 static void ResetTrail(void);
 static void EndCombat(void);
 
@@ -292,10 +339,24 @@ static struct Sprite *GetPlayerSprite(void)
     return &gSprites[gPlayerAvatar.spriteId];
 }
 
+static u8 GetFighterOamPriority(void)
+{
+    return sArena ? 1 : GetPlayerSprite()->oam.priority;
+}
+
+// Where fighters may stand in an arena (sprite centres, feet 16 px lower)
+#define ARENA_LEFT   24
+#define ARENA_RIGHT  216
+#define ARENA_TOP    40
+#define ARENA_BOTTOM 124
+
 static bool8 IsPointWalkable(s32 x, s32 y)
 {
     s16 baseX, baseY;
     s32 mapX, mapY;
+
+    if (sArena)
+        return PX(x) >= ARENA_LEFT && PX(x) <= ARENA_RIGHT && PX(y) >= ARENA_TOP && PX(y) <= ARENA_BOTTOM;
 
     SetSpritePosToMapCoords(0, 0, &baseX, &baseY);
     // The actor's feet sit in the tile whose top is at sprite.y
@@ -567,7 +628,7 @@ static u8 CreateFxSprite(u16 tag, u8 size, s32 x, s32 y)
     if (spriteId == MAX_SPRITES)
         return SPRITE_NONE;
     gSprites[spriteId].coordOffsetEnabled = TRUE;
-    gSprites[spriteId].oam.priority = GetPlayerSprite()->oam.priority;
+    gSprites[spriteId].oam.priority = GetFighterOamPriority();
     return spriteId;
 }
 
@@ -593,6 +654,214 @@ static void ShowImpact(s32 x, s32 y)
         DestroySprite(&gSprites[sImpactSpriteId]);
     sImpactSpriteId = CreateFxSprite(ANIM_TAG_IMPACT, 32, x, y);
     sImpactTimer = 10;
+}
+
+#define POPUP_TAG 0x5210
+#define MAX_POPUPS 6
+#define POPUP_DIGITS 4
+#define POPUP_FRAMES 44
+#define GLYPH_BANG 10
+#define GLYPH_COUNT 11
+
+enum {
+    POPUP_WHITE,
+    POPUP_YELLOW,
+    POPUP_GRAY,
+    POPUP_COLOR_COUNT,
+};
+
+struct RtcPopup
+{
+    u8 spriteIds[POPUP_DIGITS];
+    u8 count;
+    u8 timer;
+};
+
+// 5x7 bold digits and "!", bit 4 = left column
+static const u8 sGlyphs[GLYPH_COUNT][7] =
+{
+    {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E},
+    {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},
+    {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F},
+    {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E},
+    {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02},
+    {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},
+    {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E},
+    {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},
+    {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E},
+    {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C},
+    {0x04, 0x0E, 0x0E, 0x04, 0x04, 0x00, 0x04},
+};
+
+static const u16 sPopupPalette[16] =
+{
+    RGB(0, 0, 0), RGB(31, 31, 31), RGB(3, 3, 5), RGB(31, 27, 4), RGB(24, 24, 26), RGB(31, 15, 4),
+};
+static const u8 sPopupFill[POPUP_COLOR_COUNT] = {1, 3, 4};
+
+static u32 sPopupGfx[POPUP_COLOR_COUNT * GLYPH_COUNT * 2 * 8]; // 8x16 glyphs, 2 tiles each
+static bool8 sPopupGfxBuilt;
+static struct RtcPopup sPopups[MAX_POPUPS];
+
+static void BuildPopupGfx(void)
+{
+    u8 color, g, x, y;
+    u8 *out = (u8 *)sPopupGfx;
+
+    memset(sPopupGfx, 0, sizeof(sPopupGfx));
+    for (color = 0; color < POPUP_COLOR_COUNT; color++)
+    {
+        for (g = 0; g < GLYPH_COUNT; g++)
+        {
+            // the glyph sits at (1, 4) in its 8x16 cell with a 1 px dark outline
+            u8 px[16][8] = {{0}};
+            u8 *cell = out + (color * GLYPH_COUNT + g) * 64;
+            for (y = 0; y < 7; y++)
+            {
+                for (x = 0; x < 5; x++)
+                {
+                    s8 dx, dy;
+                    if (!(sGlyphs[g][y] & (0x10 >> x)))
+                        continue;
+                    for (dy = -1; dy <= 1; dy++)
+                        for (dx = -1; dx <= 1; dx++)
+                            if (px[y + 4 + dy][x + 1 + dx] == 0)
+                                px[y + 4 + dy][x + 1 + dx] = 2;
+                }
+            }
+            for (y = 0; y < 7; y++)
+                for (x = 0; x < 5; x++)
+                    if (sGlyphs[g][y] & (0x10 >> x))
+                        px[y + 4][x + 1] = sPopupFill[color];
+            // 4bpp, two 8x8 tiles stacked
+            for (y = 0; y < 16; y++)
+                for (x = 0; x < 8; x += 2)
+                    cell[(y / 8) * 32 + (y % 8) * 4 + x / 2] = px[y][x] | (px[y][x + 1] << 4);
+        }
+    }
+    sPopupGfxBuilt = TRUE;
+}
+
+static u8 LoadActorPalette(const u16 *data, u16 tag);
+
+static void DestroyPopup(struct RtcPopup *popup)
+{
+    u8 i;
+    for (i = 0; i < popup->count; i++)
+    {
+        if (popup->spriteIds[i] != SPRITE_NONE)
+            DestroySprite(&gSprites[popup->spriteIds[i]]);
+    }
+    popup->count = 0;
+    popup->timer = 0;
+}
+
+static void DestroyAllPopups(void)
+{
+    u8 i;
+    for (i = 0; i < MAX_POPUPS; i++)
+        DestroyPopup(&sPopups[i]);
+    if (GetSpriteTileStartByTag(POPUP_TAG) != 0xFFFF)
+        FreeSpriteTilesByTag(POPUP_TAG);
+    if (IndexOfSpritePaletteTag(POPUP_TAG) != 0xFF)
+        FreeSpritePaletteByTag(POPUP_TAG);
+}
+
+// Shows a number (or "!" when value < 0) floating up from (x, y)
+static void ShowPopup(s32 x, s32 y, s32 value, u8 color)
+{
+    struct SpriteTemplate template = {
+        .tileTag = POPUP_TAG,
+        .paletteTag = TAG_NONE,
+        .oam = &sOam8x16,
+        .anims = gDummySpriteAnimTable,
+        .images = NULL,
+        .affineAnims = gDummySpriteAffineAnimTable,
+        .callback = SpriteCallbackDummy,
+    };
+    u8 glyphs[POPUP_DIGITS];
+    u8 count = 0, i, pal;
+    struct RtcPopup *popup = NULL;
+
+    for (i = 0; i < MAX_POPUPS; i++)
+    {
+        if (sPopups[i].count == 0)
+        {
+            popup = &sPopups[i];
+            break;
+        }
+    }
+    if (popup == NULL)
+        return;
+
+    if (!sPopupGfxBuilt)
+        BuildPopupGfx();
+    if (GetSpriteTileStartByTag(POPUP_TAG) == 0xFFFF)
+    {
+        struct SpriteSheet sheet = {sPopupGfx, sizeof(sPopupGfx), POPUP_TAG};
+        LoadSpriteSheet(&sheet);
+        if (GetSpriteTileStartByTag(POPUP_TAG) == 0xFFFF)
+            return;
+    }
+    pal = IndexOfSpritePaletteTag(POPUP_TAG);
+    if (pal == 0xFF)
+        pal = LoadActorPalette(sPopupPalette, POPUP_TAG);
+    if (pal == 0xFF)
+        return;
+
+    if (value < 0)
+    {
+        glyphs[count++] = GLYPH_BANG;
+    }
+    else
+    {
+        u8 digits[POPUP_DIGITS];
+        u8 n = 0;
+        do
+        {
+            digits[n++] = value % 10;
+            value /= 10;
+        } while (value != 0 && n < POPUP_DIGITS);
+        while (n != 0)
+            glyphs[count++] = digits[--n];
+    }
+
+    popup->count = 0;
+    popup->timer = 0;
+    for (i = 0; i < count; i++)
+    {
+        u8 spriteId = CreateSprite(&template, PX(x) - (count - 1) * 3 + i * 6, PX(y) - 6, 0);
+        u16 offset = (color * GLYPH_COUNT + glyphs[i]) * 2;
+        if (spriteId == MAX_SPRITES)
+            break;
+        gSprites[spriteId].sheetTileStart += offset;
+        gSprites[spriteId].oam.tileNum += offset;
+        gSprites[spriteId].oam.paletteNum = pal;
+        gSprites[spriteId].oam.priority = GetFighterOamPriority();
+        gSprites[spriteId].coordOffsetEnabled = TRUE;
+        popup->spriteIds[popup->count++] = spriteId;
+    }
+}
+
+static void UpdatePopups(void)
+{
+    u8 i, j;
+    for (i = 0; i < MAX_POPUPS; i++)
+    {
+        struct RtcPopup *popup = &sPopups[i];
+        if (popup->count == 0)
+            continue;
+        popup->timer++;
+        for (j = 0; j < popup->count; j++)
+        {
+            struct Sprite *sprite = &gSprites[popup->spriteIds[j]];
+            // pop up fast, then drift; blink out at the end
+            sprite->y2 = (popup->timer < 6) ? -(popup->timer * 2) : -12 - (popup->timer - 6) / 5;
+            sprite->invisible = (popup->timer > POPUP_FRAMES - 12) && (popup->timer & 2);
+        }
+        if (popup->timer >= POPUP_FRAMES)
+            DestroyPopup(popup);
+    }
 }
 
 static void DestroyProjectile(struct RtcProjectile *p)
@@ -797,7 +1066,7 @@ static void CreateActorSprite(struct RtcActor *actor)
         return;
     }
     gSprites[spriteId].coordOffsetEnabled = TRUE;
-    gSprites[spriteId].oam.priority = GetPlayerSprite()->oam.priority;
+    gSprites[spriteId].oam.priority = GetFighterOamPriority();
     actor->spriteId = spriteId;
 }
 
@@ -816,7 +1085,7 @@ static void FaceToward(struct RtcActor *actor, s32 dx, s32 dy)
 
 static void SyncActorSprite(struct RtcActor *actor, bool8 visible)
 {
-    struct Sprite *sprite, *player = GetPlayerSprite();
+    struct Sprite *sprite, *player = sArena ? NULL : GetPlayerSprite();
 
     if (actor->spriteId == SPRITE_NONE)
         return;
@@ -846,6 +1115,11 @@ static void SyncActorSprite(struct RtcActor *actor, bool8 visible)
         sprite->x2 = PX(actor->lungeDx * t / (LUNGE_FRAMES / 2));
         sprite->y2 = PX(actor->lungeDy * t / (LUNGE_FRAMES / 2));
     }
+    if (actor->kbTimer != 0)
+    {
+        sprite->x2 += PX(actor->kbDx * actor->kbTimer / 8);
+        sprite->y2 += PX(actor->kbDy * actor->kbTimer / 8);
+    }
     if (!actor->moving && actor->usesMini && actor->lungeTimer == 0)
         sprite->y2 += ((gMain.vblankCounter1 >> 4) & 1) ? -1 : 0;
     if (actor->moving && actor->lungeTimer == 0 && !actor->usesFmn)
@@ -854,12 +1128,22 @@ static void SyncActorSprite(struct RtcActor *actor, bool8 visible)
         static const s8 sHop[8] = {0, -1, -2, -3, -3, -2, -1, 0};
         sprite->y2 += sHop[(actor->walkFrame >> 1) & 7];
     }
-    sprite->oam.priority = player->oam.priority;
-    sprite->subpriority = (sprite->y + sprite->y2 >= player->y) ? player->subpriority - 1 : player->subpriority + 1;
+    if (player == NULL)
+    {
+        // arena: lower on screen draws in front
+        s32 sub = 160 - (sprite->y + sprite->y2) / 2;
+        sprite->oam.priority = 1;
+        sprite->subpriority = (sub < 1) ? 1 : (sub > 250 ? 250 : sub);
+    }
+    else
+    {
+        sprite->oam.priority = player->oam.priority;
+        sprite->subpriority = (sprite->y + sprite->y2 >= player->y) ? player->subpriority - 1 : player->subpriority + 1;
+    }
     // walking sprites have real left/right frames; the others are flipped
     sprite->hFlip = actor->usesFmn ? FALSE : actor->faceRight;
     sprite->oam.matrixNum = sprite->hFlip ? ST_OAM_HFLIP : 0;
-    sprite->invisible = !visible || player->invisible || (actor->hurtTimer & 2);
+    sprite->invisible = !visible || (player != NULL && player->invisible) || (actor->hurtTimer & 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -899,10 +1183,28 @@ static void DrawPanelFrame(u8 windowId)
 {
     u16 w = gWindows[windowId].window.width * 8, h = gWindows[windowId].window.height * 8;
     FillWindowPixelBuffer(windowId, PIXEL_FILL(COL_PANEL));
-    FillWindowPixelRect(windowId, PIXEL_FILL(COL_BORDER), 0, 0, w, 1);
-    FillWindowPixelRect(windowId, PIXEL_FILL(COL_BORDER), 0, h - 1, w, 1);
-    FillWindowPixelRect(windowId, PIXEL_FILL(COL_BORDER), 0, 0, 1, h);
-    FillWindowPixelRect(windowId, PIXEL_FILL(COL_BORDER), w - 1, 0, 1, h);
+    // lighter top half for a bit of depth
+    FillWindowPixelRect(windowId, PIXEL_FILL(COL_PANEL_HI), 1, 1, w - 2, h / 2 - 1);
+    FillWindowPixelRect(windowId, PIXEL_FILL(COL_BORDER), 1, 0, w - 2, 1);
+    FillWindowPixelRect(windowId, PIXEL_FILL(COL_BORDER), 1, h - 1, w - 2, 1);
+    FillWindowPixelRect(windowId, PIXEL_FILL(COL_BORDER), 0, 1, 1, h - 2);
+    FillWindowPixelRect(windowId, PIXEL_FILL(COL_BORDER), w - 1, 1, 1, h - 2);
+    // rounded corners
+    FillWindowPixelRect(windowId, PIXEL_FILL(COL_CLEAR), 0, 0, 1, 1);
+    FillWindowPixelRect(windowId, PIXEL_FILL(COL_CLEAR), w - 1, 0, 1, 1);
+    FillWindowPixelRect(windowId, PIXEL_FILL(COL_CLEAR), 0, h - 1, 1, 1);
+    FillWindowPixelRect(windowId, PIXEL_FILL(COL_CLEAR), w - 1, h - 1, 1, 1);
+}
+
+// HP bar with a pale "just lost" segment that drains away
+static void DrawHpBar(u8 windowId, u16 x, u16 y, u16 width, u16 height, u32 hp, u32 shown, u32 maxHp)
+{
+    DrawBar(windowId, x, y, width, height, max(hp, shown), maxHp, COL_DRAIN);
+    if (hp != 0)
+        FillWindowPixelRect(windowId, PIXEL_FILL(HpColor(hp, maxHp)), x, y, max(1, hp * width / maxHp), height);
+    // a 1 px shine on the top row
+    if (height > 2 && hp != 0)
+        FillWindowPixelRect(windowId, PIXEL_FILL(COL_WHITE), x, y, max(1, hp * width / maxHp), 1);
 }
 
 static void DrawEnemyWindow(void)
@@ -910,9 +1212,14 @@ static void DrawEnemyWindow(void)
     u8 win = sWindowIds[WIN_ENEMY];
     u16 hp = GetMonData(&sEnemyMon, MON_DATA_HP), maxHp = GetMonData(&sEnemyMon, MON_DATA_MAX_HP);
 
+    if (sEnemy.species == SPECIES_NONE)
+    {
+        FillWindowPixelBuffer(win, PIXEL_FILL(COL_CLEAR));
+        return;
+    }
     DrawPanelFrame(win);
     PrintNameAndLevel(win, gSpeciesNames[sEnemy.species], GetMonData(&sEnemyMon, MON_DATA_LEVEL));
-    DrawBar(win, 4, 15, 80, 4, hp, maxHp, HpColor(hp, maxHp));
+    DrawHpBar(win, 4, 15, 80, 4, hp, sShownHp[1], maxHp);
 }
 
 static void DrawAllyWindow(void)
@@ -935,9 +1242,10 @@ static void DrawAllyWindow(void)
     maxHp = GetMonData(mon, MON_DATA_MAX_HP);
     GetMonDisplayName(mon, name);
     PrintNameAndLevel(win, name, level);
-    DrawBar(win, 4, 14, 80, 4, hp, maxHp, HpColor(hp, maxHp));
+    DrawHpBar(win, 4, 14, 80, 4, hp, sShownHp[0], maxHp);
 
-    end = ConvertIntToDecimalStringN(buf, hp, STR_CONV_MODE_RIGHT_ALIGN, 3);
+    // the number rolls down with the bar
+    end = ConvertIntToDecimalStringN(buf, max(hp, sShownHp[0]), STR_CONV_MODE_RIGHT_ALIGN, 3);
     end = StringCopy(end, sText_Slash);
     ConvertIntToDecimalStringN(end, maxHp, STR_CONV_MODE_LEFT_ALIGN, 3);
     AddTextPrinterParameterized3(win, FONT_SMALL, 40, 17, sTextColors, TEXT_SKIP_DRAW, buf);
@@ -970,6 +1278,8 @@ static void DrawMovesWindow(void)
 
         if (sMoveCooldown[i] != 0 && sMoveCooldownMax[i] != 0)
             FillWindowPixelRect(win, PIXEL_FILL(COL_COOLDOWN), 1, y, 94 * sMoveCooldown[i] / sMoveCooldownMax[i], 11);
+        else if (sReadyFlash[i] & 2)
+            FillWindowPixelRect(win, PIXEL_FILL(COL_BORDER), 1, y, 94, 11); // just came off cooldown
 
         AddTextPrinterParameterized3(win, FONT_SMALL, 3, y - 1, sDimTextColors, TEXT_SKIP_DRAW, sKeyNames[i]);
         if (move == MOVE_NONE)
@@ -1097,6 +1407,13 @@ void RtCombat_OnSpritesReset(void)
         sProjectiles[i].spriteId = SPRITE_NONE;
         sProjectiles[i].active = FALSE;
     }
+    for (i = 0; i < MAX_POPUPS; i++)
+    {
+        sPopups[i].count = 0;
+        sPopups[i].timer = 0;
+    }
+    sOpponentSpriteId = SPRITE_NONE;
+    sPlayerSpriteId = SPRITE_NONE;
     sViewBuilt = FALSE;
     sAllyPlaced = FALSE;
     ResetTrail();
@@ -1138,6 +1455,8 @@ static void RefreshAlly(void)
     sAlly.lungeTimer = 0;
     sAlly.atkStage = sAlly.defStage = 0;
     memset(sMoveCooldown, 0, sizeof(sMoveCooldown));
+    if (partyId < PARTY_SIZE)
+        sShownHp[0] = GetMonData(&gPlayerParty[partyId], MON_DATA_HP);
     sHudDirty = TRUE;
     if (partyId < PARTY_SIZE && sViewBuilt)
         CreateActorSprite(&sAlly);
@@ -1335,6 +1654,19 @@ static void ResolveHit(bool8 fromAlly, u16 move, s32 x, s32 y)
     SetMonData(def, MON_DATA_HP, &hp);
     defActor->hurtTimer = 16;
     sHudDirty = TRUE;
+    ShowPopup(defActor->x, defActor->y, damage, (mult > 10 || crit) ? POPUP_YELLOW : (mult < 10 ? POPUP_GRAY : POPUP_WHITE));
+    {
+        // knock the target back a little, away from the attacker
+        struct RtcActor *atkActor = fromAlly ? &sAlly : &sEnemy;
+        s32 dist = DistPx(atkActor->x, atkActor->y, defActor->x, defActor->y);
+        if (dist == 0)
+            dist = 1;
+        defActor->kbDx = (defActor->x - atkActor->x) * 7 / dist;
+        defActor->kbDy = (defActor->y - atkActor->y) * 7 / dist;
+        defActor->kbTimer = 8;
+    }
+    if (mult > 10 || crit)
+        sShake = 10;
 
     if (mult > 10)
     {
@@ -1514,6 +1846,32 @@ static u16 PickEnemyMove(void)
     u16 moves[MAX_MON_MOVES];
     u8 count = 0, i;
 
+    if (sArena && (Random() % 100) < 75)
+    {
+        // trainers mostly use their best move against what is in front of them
+        u16 best = MOVE_NONE;
+        u32 bestScore = 0;
+        for (i = 0; i < MAX_MON_MOVES; i++)
+        {
+            u16 move = GetMonData(&sEnemyMon, MON_DATA_MOVE1 + i);
+            u32 score;
+            if (move == MOVE_NONE)
+                continue;
+            score = gBattleMoves[move].power * GetTypeMultiplier(gBattleMoves[move].type, sAlly.species);
+            if (gSpeciesInfo[sEnemy.species].types[0] == gBattleMoves[move].type || gSpeciesInfo[sEnemy.species].types[1] == gBattleMoves[move].type)
+                score = score * 3 / 2;
+            if (gBattleMoves[move].power == 0)
+                score = 60 + Random() % 200; // a status move now and then
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = move;
+            }
+        }
+        if (best != MOVE_NONE)
+            return best;
+    }
+
     for (i = 0; i < MAX_MON_MOVES; i++)
     {
         u16 move = GetMonData(&sEnemyMon, MON_DATA_MOVE1 + i);
@@ -1560,9 +1918,9 @@ static void UpdateEnemyAi(void)
     if (sEnemy.lungeTimer != 0)
         return;
 
-    if (hp * 5 < maxHp)
+    if (hp * 5 < maxHp && !sArena)
         sAiState = AI_FLEE;
-    else if (distAlly < CHASE_DIST)
+    else if (distAlly < CHASE_DIST || sArena)
         sAiState = AI_CHASE;
     else
         sAiState = AI_WANDER;
@@ -1591,7 +1949,8 @@ static void UpdateEnemyAi(void)
             if (!contact || distAlly <= ENEMY_REACH)
             {
                 UseMove(FALSE, move);
-                sEnemyCooldown = max(45, 110 - gSpeciesInfo[sEnemy.species].baseSpeed / 2);
+                sEnemyCooldown = sArena ? max(36, 96 - gSpeciesInfo[sEnemy.species].baseSpeed / 2)
+                                        : max(45, 110 - gSpeciesInfo[sEnemy.species].baseSpeed / 2);
             }
         }
         break;
@@ -1607,6 +1966,13 @@ static void UpdateEnemyAi(void)
 bool8 RtCombat_IsActive(void)
 {
     return sCombatState != COMBAT_NONE;
+}
+
+// While this is TRUE the D-pad drives the Pokemon, not the player (overworld.c)
+bool8 RtCombat_IsControllingMon(void)
+{
+    return !sArena && sAllyPartyId < PARTY_SIZE
+        && (sCombatState == COMBAT_FIGHT || sCombatState == COMBAT_ENEMY_FAINTING);
 }
 
 static bool8 FindSpawnPoint(s32 *x, s32 *y)
@@ -1674,11 +2040,14 @@ static void BeginCombat(void)
 
     StringCopy(name, gSpeciesNames[sEnemy.species]);
     QueueMessage3(sText_Wild, name, sText_Appeared);
+    sShownHp[0] = GetMonData(GetAllyMon(), MON_DATA_HP);
+    sShownHp[1] = GetMonData(&sEnemyMon, MON_DATA_HP);
 
     if (sViewBuilt)
     {
         CreateActorSprite(&sEnemy);
         CreateHudWindows();
+        ShowPopup(sEnemy.x, sEnemy.y - FX(6), -1, POPUP_YELLOW);
     }
 }
 
@@ -1711,10 +2080,13 @@ static void EndCombat(void)
     sImpactSpriteId = SPRITE_NONE;
     FreeFxGfx();
     RemoveHudWindows();
+    DestroyAllPopups();
     sCombatState = COMBAT_NONE;
     sMessageCount = 0;
     sAlly.lungeTimer = 0;
+    sAlly.kbTimer = 0;
     memset(sMoveCooldown, 0, sizeof(sMoveCooldown));
+    memset(sReadyFlash, 0, sizeof(sReadyFlash));
 }
 
 static void GiveExp(void)
@@ -1728,6 +2100,8 @@ static void GiveExp(void)
     if (mon == NULL)
         return;
     gained = gSpeciesInfo[sEnemy.species].expYield * GetMonData(&sEnemyMon, MON_DATA_LEVEL) / 7;
+    if (sArena)
+        gained = gained * 3 / 2; // trainer battles give 1.5x
     if (gained == 0)
         gained = 1;
     oldLevel = GetMonData(mon, MON_DATA_LEVEL);
@@ -1780,7 +2154,7 @@ static void OnEnemyFainted(void)
     u8 name[POKEMON_NAME_LENGTH + 8];
 
     StringCopy(name, gSpeciesNames[sEnemy.species]);
-    QueueMessage3(sText_Wild, name, sText_Fainted);
+    QueueMessage3(sArena ? sText_Foe : sText_Wild, name, sText_Fainted);
     PlayCry_Normal(sEnemy.species, 0);
     sCombatState = COMBAT_ENEMY_FAINTING;
     sFaintTimer = 40;
@@ -1807,6 +2181,14 @@ static void OnAllyFainted(void)
     GetMonDisplayName(GetAllyMon(), name);
     QueueMessage3(sText_Go, name, sText_Bang);
     PlayCry_Normal(sAlly.species, 0);
+    if (sArena)
+    {
+        // the next one comes out at the player's end of the arena
+        sAlly.x = FX(120);
+        sAlly.y = FX(ARENA_BOTTOM - 8);
+        if (sAlly.spriteId == SPRITE_NONE)
+            CreateActorSprite(&sAlly);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1860,10 +2242,50 @@ static void UpdateCombat(void)
                 sHudDirty = TRUE;
         }
     }
+    for (i = 0; i < MAX_MON_MOVES; i++)
+    {
+        if (sMoveCooldown[i] == 1)
+        {
+            sReadyFlash[i] = 12;
+        }
+        if (sReadyFlash[i] != 0)
+        {
+            sReadyFlash[i]--;
+            sHudDirty = TRUE;
+        }
+    }
     if (sAlly.hurtTimer != 0)
         sAlly.hurtTimer--;
     if (sEnemy.hurtTimer != 0)
         sEnemy.hurtTimer--;
+    if (sAlly.kbTimer != 0)
+        sAlly.kbTimer--;
+    if (sEnemy.kbTimer != 0)
+        sEnemy.kbTimer--;
+    UpdatePopups();
+    {
+        // HP bars drain toward the real value
+        struct Pokemon *ally = GetAllyMon();
+        u16 hps[2], maxes[2];
+        hps[0] = ally ? GetMonData(ally, MON_DATA_HP) : 0;
+        maxes[0] = ally ? GetMonData(ally, MON_DATA_MAX_HP) : 1;
+        hps[1] = GetMonData(&sEnemyMon, MON_DATA_HP);
+        maxes[1] = GetMonData(&sEnemyMon, MON_DATA_MAX_HP);
+        for (i = 0; i < 2; i++)
+        {
+            if (sShownHp[i] > hps[i])
+            {
+                u16 step = max(1, maxes[i] / 40);
+                sShownHp[i] = (sShownHp[i] - hps[i] > step) ? sShownHp[i] - step : hps[i];
+                sHudDirty = TRUE;
+            }
+            else if (sShownHp[i] < hps[i])
+            {
+                sShownHp[i] = hps[i];
+                sHudDirty = TRUE;
+            }
+        }
+    }
     if (sImpactTimer != 0 && --sImpactTimer == 0 && sImpactSpriteId != SPRITE_NONE)
     {
         DestroySprite(&gSprites[sImpactSpriteId]);
@@ -1878,12 +2300,13 @@ static void UpdateCombat(void)
         UpdateLunge(FALSE);
         UpdateEnemyAi();
         UpdateProjectiles();
-        if (sCombatState == COMBAT_FIGHT
-         && DistPx(sEnemy.x, sEnemy.y, FX(GetPlayerSprite()->x), FX(GetPlayerSprite()->y)) > ESCAPE_DIST)
+        if (sCombatState == COMBAT_FIGHT && !sArena
+         && (JOY_NEW(B_BUTTON) || DistPx(sEnemy.x, sEnemy.y, FX(GetPlayerSprite()->x), FX(GetPlayerSprite()->y)) > ESCAPE_DIST))
         {
+            // B runs away; a wild Pokemon that wanders off flees on its own
             u8 name[POKEMON_NAME_LENGTH + 8];
             u16 hp = GetMonData(&sEnemyMon, MON_DATA_HP), maxHp = GetMonData(&sEnemyMon, MON_DATA_MAX_HP);
-            if (hp * 5 < maxHp)
+            if (!JOY_NEW(B_BUTTON) && hp * 5 < maxHp)
             {
                 StringCopy(name, gSpeciesNames[sEnemy.species]);
                 QueueMessage3(sText_Wild, name, sText_Fled);
@@ -1909,21 +2332,23 @@ static void UpdateCombat(void)
         if (--sFaintTimer == 0)
         {
             DestroyActorSprite(&sEnemy);
-            Overworld_ChangeMusicToDefault();
+            if (!sArena)
+                Overworld_ChangeMusicToDefault();
             GiveExp();
             sCombatState = COMBAT_WRAP_UP;
         }
         break;
     case COMBAT_WRAP_UP:
         UpdateProjectiles();
-        if (sMessageCount == 0)
+        if (sMessageCount == 0 && !sArena)
             EndCombat();
         break;
     case COMBAT_WHITEOUT:
         if (sFaintTimer != 0 && --sFaintTimer == 0)
         {
             BeginNormalPaletteFade(PALETTES_ALL, 0, 0, 16, RGB_BLACK);
-            LockPlayerFieldControls();
+            if (!sArena)
+                LockPlayerFieldControls();
         }
         break;
     }
@@ -1933,6 +2358,8 @@ void RtCombat_Update(void)
 {
     bool8 paused;
 
+    if (sArena)
+        return;
     if (sCombatState == COMBAT_WHITEOUT && sFaintTimer == 0)
     {
         if (!gPaletteFade.active)
@@ -1957,6 +2384,13 @@ void RtCombat_Update(void)
         return;
     }
     gRtCombatDebugRequest = FALSE;
+    if (gRtCombatArenaDebugRequest && !paused)
+    {
+        DoDebugArena(sDebugArenaNext);
+        sDebugArenaNext = (sDebugArenaNext + 1) % RTC_ARENA_COUNT;
+        return;
+    }
+    gRtCombatArenaDebugRequest = FALSE;
 
     // leaving the map ends the fight
     if (sCombatState != COMBAT_NONE
@@ -1973,7 +2407,9 @@ void RtCombat_Update(void)
 
     if (!paused)
     {
-        if (sAllyPartyId < PARTY_SIZE)
+        if (sAllyPartyId < PARTY_SIZE && RtCombat_IsControllingMon())
+            UpdateControlledAlly();
+        else if (sAllyPartyId < PARTY_SIZE)
             UpdateAllyMovement();
         if (sCombatState != COMBAT_NONE)
         {
@@ -1998,6 +2434,616 @@ void RtCombat_Update(void)
         gSprites[sEnemy.spriteId].x = PX(sEnemy.x);
         gSprites[sEnemy.spriteId].y = PX(sEnemy.y);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Boss arenas: gym leaders, rivals, the Elite Four, the Champion and the team
+// bosses are fought on a themed screen of their own (art: tools/rt_arenas.py).
+// The arena reports back through gMain.savedCallback (CB2_EndTrainerBattle),
+// so badges, flags and the post-battle scripts work as after a normal battle.
+
+enum {
+    ARENA_INTRO,
+    ARENA_SEND_OUT,
+    ARENA_FIGHT,
+    ARENA_VICTORY,
+    ARENA_SPEECH,
+    ARENA_FADE_OUT,
+    ARENA_LOST,
+};
+
+#define ARENA_SPEECH_BASE_BLOCK (HUD_BASE_BLOCK + 33 + 44 + 72 + 36)
+
+static const struct BgTemplate sArenaBgTemplates[] =
+{
+    {.bg = 0, .charBaseIndex = 2, .mapBaseIndex = 31, .screenSize = 0, .paletteMode = 0, .priority = 0, .baseTile = 0},
+    {.bg = 1, .charBaseIndex = 0, .mapBaseIndex = 30, .screenSize = 0, .paletteMode = 0, .priority = 3, .baseTile = 0},
+};
+
+static const struct WindowTemplate sArenaNoWindows[] = {DUMMY_WIN_TEMPLATE};
+
+static const struct WindowTemplate sSpeechWindowTemplate =
+{
+    .bg = 0, .tilemapLeft = 1, .tilemapTop = 14, .width = 28, .height = 6, .paletteNum = HUD_PALETTE, .baseBlock = ARENA_SPEECH_BASE_BLOCK,
+};
+
+static u8 GetArenaForTrainer(u16 trainerId)
+{
+    switch (gTrainers[trainerId].trainerPic)
+    {
+    case TRAINER_PIC_LEADER_ROXANNE:       return RTC_ARENA_ROCK;
+    case TRAINER_PIC_LEADER_BRAWLY:        return RTC_ARENA_DOJO;
+    case TRAINER_PIC_LEADER_WATTSON:       return RTC_ARENA_ELECTRIC;
+    case TRAINER_PIC_LEADER_FLANNERY:      return RTC_ARENA_LAVA;
+    case TRAINER_PIC_LEADER_NORMAN:        return RTC_ARENA_NORMAL;
+    case TRAINER_PIC_LEADER_WINONA:        return RTC_ARENA_SKY;
+    case TRAINER_PIC_LEADER_TATE_AND_LIZA: return RTC_ARENA_PSYCHIC;
+    case TRAINER_PIC_LEADER_JUAN:          return RTC_ARENA_WATER;
+    case TRAINER_PIC_ELITE_FOUR_SIDNEY:    return RTC_ARENA_DARK;
+    case TRAINER_PIC_ELITE_FOUR_PHOEBE:    return RTC_ARENA_GHOST;
+    case TRAINER_PIC_ELITE_FOUR_GLACIA:    return RTC_ARENA_ICE;
+    case TRAINER_PIC_ELITE_FOUR_DRAKE:     return RTC_ARENA_DRAGON;
+    case TRAINER_PIC_CHAMPION_WALLACE:     return RTC_ARENA_CHAMPION;
+    case TRAINER_PIC_MAGMA_LEADER_MAXIE:   return RTC_ARENA_MAGMA;
+    case TRAINER_PIC_AQUA_LEADER_ARCHIE:   return RTC_ARENA_AQUA;
+    case TRAINER_PIC_BRENDAN:
+    case TRAINER_PIC_MAY:
+    case TRAINER_PIC_WALLY:                return RTC_ARENA_RIVAL;
+    }
+    switch (gTrainers[trainerId].trainerClass)
+    {
+    case TRAINER_CLASS_LEADER:       return RTC_ARENA_NORMAL;
+    case TRAINER_CLASS_ELITE_FOUR:   return RTC_ARENA_DARK;
+    case TRAINER_CLASS_CHAMPION:     return RTC_ARENA_CHAMPION;
+    case TRAINER_CLASS_RIVAL:        return RTC_ARENA_RIVAL;
+    case TRAINER_CLASS_AQUA_LEADER:  return RTC_ARENA_AQUA;
+    case TRAINER_CLASS_MAGMA_LEADER: return RTC_ARENA_MAGMA;
+    }
+    return RTC_ARENA_COUNT;
+}
+
+// The opponent's overworld sprite when the map didn't give us one
+static u16 GetBossGraphicsId(u16 trainerId)
+{
+    switch (gTrainers[trainerId].trainerPic)
+    {
+    case TRAINER_PIC_LEADER_ROXANNE:       return OBJ_EVENT_GFX_ROXANNE;
+    case TRAINER_PIC_LEADER_BRAWLY:        return OBJ_EVENT_GFX_BRAWLY;
+    case TRAINER_PIC_LEADER_WATTSON:       return OBJ_EVENT_GFX_WATTSON;
+    case TRAINER_PIC_LEADER_FLANNERY:      return OBJ_EVENT_GFX_FLANNERY;
+    case TRAINER_PIC_LEADER_NORMAN:        return OBJ_EVENT_GFX_NORMAN;
+    case TRAINER_PIC_LEADER_WINONA:        return OBJ_EVENT_GFX_WINONA;
+    case TRAINER_PIC_LEADER_TATE_AND_LIZA: return OBJ_EVENT_GFX_TATE;
+    case TRAINER_PIC_LEADER_JUAN:          return OBJ_EVENT_GFX_JUAN;
+    case TRAINER_PIC_ELITE_FOUR_SIDNEY:    return OBJ_EVENT_GFX_SIDNEY;
+    case TRAINER_PIC_ELITE_FOUR_PHOEBE:    return OBJ_EVENT_GFX_PHOEBE;
+    case TRAINER_PIC_ELITE_FOUR_GLACIA:    return OBJ_EVENT_GFX_GLACIA;
+    case TRAINER_PIC_ELITE_FOUR_DRAKE:     return OBJ_EVENT_GFX_DRAKE;
+    case TRAINER_PIC_CHAMPION_WALLACE:     return OBJ_EVENT_GFX_WALLACE;
+    case TRAINER_PIC_MAGMA_LEADER_MAXIE:   return OBJ_EVENT_GFX_MAXIE;
+    case TRAINER_PIC_AQUA_LEADER_ARCHIE:   return OBJ_EVENT_GFX_ARCHIE;
+    case TRAINER_PIC_BRENDAN:              return OBJ_EVENT_GFX_BRENDAN_NORMAL;
+    case TRAINER_PIC_MAY:                  return OBJ_EVENT_GFX_MAY_NORMAL;
+    case TRAINER_PIC_WALLY:                return OBJ_EVENT_GFX_WALLY;
+    }
+    return 0xFFFF;
+}
+
+static void VBlankCB_Arena(void)
+{
+    LoadOam();
+    ProcessSpriteCopyRequests();
+    TransferPlttBuffer();
+}
+
+static bool8 FindNextEnemy(void)
+{
+    for (; sArenaEnemyIndex < PARTY_SIZE; sArenaEnemyIndex++)
+    {
+        struct Pokemon *mon = &gEnemyParty[sArenaEnemyIndex];
+        if (GetMonData(mon, MON_DATA_SPECIES) != SPECIES_NONE && GetMonData(mon, MON_DATA_HP) != 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void GetTrainerFullName(u8 *dest)
+{
+    StringCopy(dest, gTrainerClassNames[gTrainers[sArenaTrainerId].trainerClass]);
+    StringAppend(dest, sText_Space);
+    StringAppend(dest, gTrainers[sArenaTrainerId].trainerName);
+}
+
+static void SendOutEnemy(void)
+{
+    u8 msg[64];
+
+    sEnemyMon = gEnemyParty[sArenaEnemyIndex];
+    sEnemy.species = GetMonData(&sEnemyMon, MON_DATA_SPECIES);
+    sEnemy.personality = GetMonData(&sEnemyMon, MON_DATA_PERSONALITY);
+    sEnemy.x = FX(120);
+    sEnemy.y = FX(ARENA_TOP + 12);
+    sEnemy.dir = DIR_SOUTH;
+    sEnemy.hurtTimer = sEnemy.lungeTimer = sEnemy.kbTimer = 0;
+    sEnemy.atkStage = sEnemy.defStage = 0;
+    sShownHp[1] = GetMonData(&sEnemyMon, MON_DATA_HP);
+    sEnemyCooldown = 50;
+    sAiState = AI_CHASE;
+    DestroyActorSprite(&sEnemy);
+    CreateActorSprite(&sEnemy);
+    GetSetPokedexFlag(SpeciesToNationalPokedexNum(sEnemy.species), FLAG_SET_SEEN);
+    PlayCry_Normal(sEnemy.species, 0);
+
+    StringCopy(msg, gTrainers[sArenaTrainerId].trainerName);
+    StringAppend(msg, sText_SentOut);
+    StringAppend(msg, gSpeciesNames[sEnemy.species]);
+    StringAppend(msg, sText_Bang);
+    QueueMessage(msg);
+    sHudDirty = TRUE;
+}
+
+static u32 GetArenaPrizeMoney(void)
+{
+    u32 i, lastLevel = 0;
+    for (i = 0; i < PARTY_SIZE; i++)
+    {
+        if (GetMonData(&gEnemyParty[i], MON_DATA_SPECIES) != SPECIES_NONE)
+            lastLevel = GetMonData(&gEnemyParty[i], MON_DATA_LEVEL);
+    }
+    for (i = 0; gTrainerMoneyTable[i].classId != 0xFF; i++)
+    {
+        if (gTrainerMoneyTable[i].classId == gTrainers[sArenaTrainerId].trainerClass)
+            break;
+    }
+    return 4 * lastLevel * gTrainerMoneyTable[i].value;
+}
+
+static void ArenaVictory(void)
+{
+    u8 msg[64];
+    u8 buf[12];
+    u32 prize = GetArenaPrizeMoney();
+    u8 trainerClass = gTrainers[sArenaTrainerId].trainerClass;
+
+    if (trainerClass == TRAINER_CLASS_LEADER)
+        PlayBGM(MUS_VICTORY_GYM_LEADER);
+    else if (trainerClass == TRAINER_CLASS_ELITE_FOUR || trainerClass == TRAINER_CLASS_CHAMPION)
+        PlayBGM(MUS_VICTORY_LEAGUE);
+    else if (trainerClass == TRAINER_CLASS_AQUA_LEADER || trainerClass == TRAINER_CLASS_MAGMA_LEADER)
+        PlayBGM(MUS_VICTORY_AQUA_MAGMA);
+    else
+        PlayBGM(MUS_VICTORY_TRAINER);
+
+    StringCopy(msg, sText_Defeated);
+    GetTrainerFullName(msg + StringLength(msg));
+    StringAppend(msg, sText_Bang);
+    QueueMessage(msg);
+
+    AddMoney(&gSaveBlock1Ptr->money, prize);
+    ConvertIntToDecimalStringN(buf, prize, STR_CONV_MODE_LEFT_ALIGN, 7);
+    QueueMessage3(sText_GotMoney, buf, sText_ForWinning);
+    sArenaPhase = ARENA_VICTORY;
+}
+
+static void ShowDefeatSpeech(void)
+{
+    const u8 *speech = GetTrainerALoseText();
+
+    SetHudShown(FALSE);
+    sSpeechWindowId = AddWindow(&sSpeechWindowTemplate);
+    if (sSpeechWindowId == WINDOW_NONE || speech == NULL)
+    {
+        sArenaPhase = ARENA_FADE_OUT;
+        return;
+    }
+    // a classic white text box: dark text, grey shadow
+    FillWindowPixelBuffer(sSpeechWindowId, PIXEL_FILL(COL_WHITE));
+    FillWindowPixelRect(sSpeechWindowId, PIXEL_FILL(COL_BORDER), 0, 0, 28 * 8, 2);
+    PutWindowTilemap(sSpeechWindowId);
+    CopyWindowToVram(sSpeechWindowId, COPYWIN_FULL);
+    StringExpandPlaceholders(gStringVar4, speech);
+    gTextFlags.canABSpeedUpPrint = TRUE;
+    gTextFlags.autoScroll = FALSE;
+    AddTextPrinterParameterized(sSpeechWindowId, FONT_NORMAL, gStringVar4, 8, 6, GetPlayerTextSpeedDelay(), NULL);
+    sArenaPhase = ARENA_SPEECH;
+}
+
+static void ArenaCleanup(void)
+{
+    EndCombat();
+    DestroyActorSprite(&sAlly);
+    if (sSpeechWindowId != WINDOW_NONE)
+        RemoveWindow(sSpeechWindowId);
+    sSpeechWindowId = WINDOW_NONE;
+    FreeAllWindowBuffers();
+    sArena = FALSE;
+    sViewBuilt = FALSE;
+    sAllyPlaced = FALSE;
+    sAllyPartyId = PARTY_SIZE;
+    sAlly.species = SPECIES_NONE;
+    ResetTrail();
+}
+
+#define LEASH_DIST 88 // how far from the player a steered Pokemon may go on the map
+
+static bool8 CanSteerTo(s32 x, s32 y)
+{
+    if (!IsPointWalkable(x, y))
+        return FALSE;
+    if (!sArena && DistPx(x, y, FX(GetPlayerSprite()->x), FX(GetPlayerSprite()->y)) > LEASH_DIST)
+        return FALSE;
+    return TRUE;
+}
+
+static void UpdateControlledAlly(void)
+{
+    s32 oldX = sAlly.x, oldY = sAlly.y, nx = sAlly.x, ny = sAlly.y;
+    s32 speed = FX(1) + 6;
+
+    if (sAlly.lungeTimer != 0 || GetAllyMon() == NULL)
+    {
+        sAlly.moving = FALSE;
+        return;
+    }
+    // you steer your Pokemon directly in an arena
+    if (JOY_HELD(DPAD_LEFT))
+        nx -= speed;
+    if (JOY_HELD(DPAD_RIGHT))
+        nx += speed;
+    if (JOY_HELD(DPAD_UP))
+        ny -= speed;
+    if (JOY_HELD(DPAD_DOWN))
+        ny += speed;
+    if (CanSteerTo(nx, sAlly.y))
+        sAlly.x = nx;
+    if (CanSteerTo(sAlly.x, ny))
+        sAlly.y = ny;
+
+    sAlly.moving = (sAlly.x != oldX || sAlly.y != oldY);
+    if (sAlly.moving)
+    {
+        sAlly.walkFrame++;
+        FaceToward(&sAlly, sAlly.x - oldX, sAlly.y - oldY);
+    }
+    else if (sEnemy.spriteId != SPRITE_NONE)
+    {
+        FaceToward(&sAlly, sEnemy.x - sAlly.x, sEnemy.y - sAlly.y);
+    }
+}
+
+static void CB2_Arena(void);
+
+static void UpdateArena(void)
+{
+    if (sShake != 0)
+    {
+        sShake--;
+        ChangeBgX(1, (sShake == 0) ? 0 : ((sShake & 2) ? 2 : -2) << 8, BG_COORD_SET);
+        ChangeBgY(1, (sShake == 0) ? 0 : ((sShake & 4) ? 1 : -1) << 8, BG_COORD_SET);
+    }
+
+    switch (sArenaPhase)
+    {
+    case ARENA_INTRO:
+        if (gPaletteFade.active)
+            break;
+        if (++sArenaTimer == 40)
+        {
+            u8 msg[64];
+            GetTrainerFullName(msg);
+            StringAppend(msg, sText_WantsToBattle);
+            QueueMessage(msg);
+        }
+        if (sArenaTimer == 110)
+        {
+            sArenaTimer = 0;
+            sArenaPhase = ARENA_SEND_OUT;
+        }
+        break;
+    case ARENA_SEND_OUT:
+        if (sArenaTimer++ == 0)
+        {
+            u8 name[POKEMON_NAME_LENGTH + 2];
+            SendOutEnemy();
+            GetMonDisplayName(GetAllyMon(), name);
+            QueueMessage3(sText_Go, name, sText_Bang);
+            PlayCry_Normal(sAlly.species, 0);
+        }
+        if (sArenaTimer == 70)
+        {
+            QueueMessage(sText_Fight);
+            sCombatState = COMBAT_FIGHT;
+            sArenaPhase = ARENA_FIGHT;
+            sArenaTimer = 0;
+        }
+        break;
+    case ARENA_FIGHT:
+        UpdateControlledAlly();
+        UpdateCombat();
+        if (sCombatState == COMBAT_WRAP_UP && sMessageCount <= 1)
+        {
+            // that one is down: the next comes out, or it's over
+            sArenaEnemyIndex++;
+            if (FindNextEnemy())
+            {
+                SendOutEnemy();
+                sCombatState = COMBAT_FIGHT;
+            }
+            else
+            {
+                sCombatState = COMBAT_NONE;
+                ArenaVictory();
+            }
+        }
+        else if (sCombatState == COMBAT_WHITEOUT && sFaintTimer == 0 && !gPaletteFade.active)
+        {
+            sArenaPhase = ARENA_LOST;
+        }
+        break;
+    case ARENA_VICTORY:
+        UpdateControlledAlly();
+        UpdatePopups();
+        if (sMessageCount == 0)
+            ShowDefeatSpeech();
+        break;
+    case ARENA_SPEECH:
+        if (!IsTextPrinterActive(sSpeechWindowId) && JOY_NEW(A_BUTTON | B_BUTTON))
+        {
+            BeginNormalPaletteFade(PALETTES_ALL, 0, 0, 16, RGB_BLACK);
+            sArenaPhase = ARENA_FADE_OUT;
+        }
+        break;
+    case ARENA_FADE_OUT:
+        if (!gPaletteFade.active)
+        {
+            ArenaCleanup();
+            gBattleOutcome = B_OUTCOME_WON;
+            SetMainCallback2(gMain.savedCallback);
+        }
+        return;
+    case ARENA_LOST:
+        ArenaCleanup();
+        gBattleOutcome = B_OUTCOME_LOST;
+        gMain.state = 0;
+        SetMainCallback2(gMain.savedCallback);
+        return;
+    }
+
+    // A skips to the next message
+    if (sMessageCount != 0 && JOY_NEW(A_BUTTON) && sArenaPhase != ARENA_SPEECH)
+        sMessageTimer = 1;
+    UpdateMessages();
+    if (sArenaPhase != ARENA_SPEECH && sArenaPhase != ARENA_FADE_OUT)
+    {
+        SetHudShown(TRUE);
+        if (sHudDirty || (++sHudTick & 7) == 0)
+            RedrawHud();
+    }
+    SyncActorSprite(&sAlly, TRUE);
+    if (sCombatState != COMBAT_ENEMY_FAINTING)
+        SyncActorSprite(&sEnemy, TRUE);
+    else if (sEnemy.spriteId != SPRITE_NONE)
+    {
+        gSprites[sEnemy.spriteId].x = PX(sEnemy.x);
+        gSprites[sEnemy.spriteId].y = PX(sEnemy.y);
+    }
+}
+
+static void CB2_Arena(void)
+{
+    RunTasks();
+    UpdateArena();
+    AnimateSprites();
+    BuildOamBuffer();
+    RunTextPrinters();
+    UpdatePaletteFade();
+    DoScheduledBgTilemapCopiesToVram();
+}
+
+// A standing overworld character (the opponent at the back, you at the front)
+static u8 CreateArenaPerson(u16 graphicsId, s16 x, s16 y, u8 anim)
+{
+    u8 spriteId;
+    if (graphicsId == 0xFFFF)
+        return SPRITE_NONE;
+    spriteId = CreateObjectGraphicsSprite(graphicsId, SpriteCallbackDummy, x, y, 100);
+    if (spriteId == MAX_SPRITES)
+        return SPRITE_NONE;
+    gSprites[spriteId].oam.priority = 2;
+    StartSpriteAnim(&gSprites[spriteId], anim);
+    return spriteId;
+}
+
+static void CB2_InitArena(void)
+{
+    const struct RtcArenaGfx *gfx = &sArenaGfx[sArenaId];
+    u32 i;
+
+    switch (gMain.state)
+    {
+    case 0:
+        SetVBlankCallback(NULL);
+        gMain.state++;
+        break;
+    case 1:
+        DmaClearLarge16(3, (void *)(VRAM), VRAM_SIZE, 0x1000);
+        DmaClear32(3, OAM, OAM_SIZE);
+        DmaClear16(3, PLTT, PLTT_SIZE);
+        SetGpuReg(REG_OFFSET_DISPCNT, 0);
+        ResetBgsAndClearDma3BusyFlags(0);
+        InitBgsFromTemplates(0, sArenaBgTemplates, ARRAY_COUNT(sArenaBgTemplates));
+        for (i = 0; i < 4; i++)
+        {
+            ChangeBgX(i, 0, BG_COORD_SET);
+            ChangeBgY(i, 0, BG_COORD_SET);
+        }
+        for (i = 0; i < WIN_COUNT; i++)
+            sWindowIds[i] = WINDOW_NONE;
+        sSpeechWindowId = WINDOW_NONE;
+        InitWindows(sArenaNoWindows);
+        DeactivateAllTextPrinters();
+        SetGpuReg(REG_OFFSET_BLDCNT, 0);
+        gMain.state++;
+        break;
+    case 2:
+        ResetPaletteFade();
+        ScanlineEffect_Stop();
+        ResetTasks();
+        ResetSpriteData();
+        FreeAllSpritePalettes();
+        gReservedSpritePaletteCount = 0;
+        gMain.state++;
+        break;
+    case 3:
+        // the arena picture on BG1
+        LoadBgTiles(1, gfx->tiles, gfx->tileCount * TILE_SIZE_4BPP, 0);
+        memset(sArenaTilemap, 0, sizeof(sArenaTilemap));
+        for (i = 0; i < 20; i++)
+            memcpy(&sArenaTilemap[i * 32], &gfx->tilemap[i * 30], 30 * sizeof(u16));
+        SetBgTilemapBuffer(1, sArenaTilemap);
+        CopyBgTilemapBufferToVram(1);
+        LoadPalette(gfx->palettes, BG_PLTT_ID(0), gfx->paletteCount * PLTT_SIZE_4BPP);
+        gMain.state++;
+        break;
+    case 4:
+        if (gTrainers[sArenaTrainerId].trainerPic == TRAINER_PIC_LEADER_TATE_AND_LIZA)
+        {
+            // the twins stand side by side
+            sOpponentSpriteId = CreateArenaPerson(OBJ_EVENT_GFX_TATE, 110, 28, ANIM_STD_FACE_SOUTH);
+            CreateArenaPerson(OBJ_EVENT_GFX_LIZA, 130, 28, ANIM_STD_FACE_SOUTH);
+        }
+        else
+        {
+            sOpponentSpriteId = CreateArenaPerson(sOpponentGfxId != 0xFFFF ? sOpponentGfxId : GetBossGraphicsId(sArenaTrainerId),
+                                                  120, 28, ANIM_STD_FACE_SOUTH);
+        }
+        sPlayerSpriteId = CreateArenaPerson(GetPlayerAvatarGraphicsIdByStateId(PLAYER_AVATAR_STATE_NORMAL), 120, 140, ANIM_STD_FACE_NORTH);
+        RefreshAlly();
+        sAlly.x = FX(120);
+        sAlly.y = FX(ARENA_BOTTOM - 8);
+        sAlly.dir = DIR_NORTH;
+        sAlly.moving = FALSE;
+        sAllyPlaced = TRUE;
+        CreateActorSprite(&sAlly);
+        sShownHp[0] = GetMonData(GetAllyMon(), MON_DATA_HP);
+        CreateHudWindows();
+        sViewBuilt = TRUE;
+        gMain.state++;
+        break;
+    case 5:
+        ShowBg(0);
+        ShowBg(1);
+        SetGpuReg(REG_OFFSET_DISPCNT, DISPCNT_OBJ_ON | DISPCNT_OBJ_1D_MAP | DISPCNT_BG0_ON | DISPCNT_BG1_ON);
+        BeginNormalPaletteFade(PALETTES_ALL, 0, 16, 0, RGB_BLACK);
+        SetVBlankCallback(VBlankCB_Arena);
+        SetMainCallback2(CB2_Arena);
+        break;
+    }
+}
+
+#define tState      data[0]
+#define tTransition data[1]
+
+static void Task_StartArena(u8 taskId)
+{
+    s16 *data = gTasks[taskId].data;
+
+    switch (tState)
+    {
+    case 0:
+        BattleTransition_StartOnField(tTransition);
+        tState++;
+        break;
+    case 1:
+        if (IsBattleTransitionDone() == TRUE)
+        {
+            CleanupOverworldWindowsAndTilemaps();
+            gMain.state = 0;
+            SetMainCallback2(CB2_InitArena);
+            DestroyTask(taskId);
+        }
+        break;
+    }
+}
+
+#undef tState
+#undef tTransition
+
+// One boss per arena theme, for the F6 debug fight
+static const u16 sDebugArenaTrainers[RTC_ARENA_COUNT] =
+{
+    [RTC_ARENA_ROCK]     = TRAINER_ROXANNE_1,
+    [RTC_ARENA_DOJO]     = TRAINER_BRAWLY_1,
+    [RTC_ARENA_ELECTRIC] = TRAINER_WATTSON_1,
+    [RTC_ARENA_LAVA]     = TRAINER_FLANNERY_1,
+    [RTC_ARENA_NORMAL]   = TRAINER_NORMAN_1,
+    [RTC_ARENA_SKY]      = TRAINER_WINONA_1,
+    [RTC_ARENA_PSYCHIC]  = TRAINER_TATE_AND_LIZA_1,
+    [RTC_ARENA_WATER]    = TRAINER_JUAN_1,
+    [RTC_ARENA_DARK]     = TRAINER_SIDNEY,
+    [RTC_ARENA_GHOST]    = TRAINER_PHOEBE,
+    [RTC_ARENA_ICE]      = TRAINER_GLACIA,
+    [RTC_ARENA_DRAGON]   = TRAINER_DRAKE,
+    [RTC_ARENA_CHAMPION] = TRAINER_WALLACE,
+    [RTC_ARENA_RIVAL]    = TRAINER_BRENDAN_ROUTE_103_MUDKIP,
+    [RTC_ARENA_MAGMA]    = TRAINER_MAXIE_MT_CHIMNEY,
+    [RTC_ARENA_AQUA]     = TRAINER_ARCHIE,
+};
+bool8 RtCombat_TryStartArena(u16 trainerId, u8 transition, u16 opponentGfxId);
+
+// F6: fight the next boss in the list (outside of any script, so nothing
+// story-related happens after it)
+static void DoDebugArena(u8 arena)
+{
+    gRtCombatArenaDebugRequest = FALSE;
+    if (CalculatePlayerPartyCount() == 0)
+        return;
+    gTrainerBattleOpponent_A = sDebugArenaTrainers[arena];
+    gTrainerBattleOpponent_B = 0;
+    gBattleTypeFlags = BATTLE_TYPE_TRAINER;
+    gMain.savedCallback = CB2_ReturnToField;
+    if (RtCombat_TryStartArena(gTrainerBattleOpponent_A, B_TRANSITION_BIG_POKEBALL, 0xFFFF))
+    {
+        PlayMapChosenOrBattleBGM(0);
+        LockPlayerFieldControls();
+    }
+}
+
+bool8 RtCombat_TryStartArena(u16 trainerId, u8 transition, u16 opponentGfxId)
+{
+    u8 arena = GetArenaForTrainer(trainerId);
+    u8 taskId;
+
+    if (arena >= RTC_ARENA_COUNT || FindFirstAblePartyMon() >= PARTY_SIZE)
+        return FALSE;
+    if (gBattleTypeFlags & (BATTLE_TYPE_LINK | BATTLE_TYPE_FRONTIER | BATTLE_TYPE_PYRAMID | BATTLE_TYPE_TRAINER_HILL | BATTLE_TYPE_INGAME_PARTNER))
+        return FALSE;
+
+    // a wild fight in progress on the map is dropped
+    if (sCombatState != COMBAT_NONE)
+        EndCombat();
+
+    RtCombat_CreateTrainerParty();
+    sArena = TRUE;
+    sArenaId = arena;
+    sArenaTrainerId = trainerId;
+    sArenaEnemyIndex = 0;
+    sArenaPhase = ARENA_INTRO;
+    sArenaTimer = 0;
+    sOpponentGfxId = opponentGfxId;
+    sShake = 0;
+    sEnemy.species = SPECIES_NONE;
+    sMessageCount = 0;
+    sCombatState = COMBAT_NONE;
+    if (!FindNextEnemy())
+    {
+        sArena = FALSE;
+        return FALSE;
+    }
+
+    taskId = CreateTask(Task_StartArena, 1);
+    gTasks[taskId].data[1] = transition;
+    return TRUE;
 }
 
 // ---------------------------------------------------------------------------
@@ -2027,6 +3073,31 @@ u16 RtCombat_AutoplayKeys(bool8 *fast)
     gRtcAutoCombatKeys = 0;
     *fast = TRUE;
 
+    if (sArena)
+    {
+        static u32 sArenaFrames;
+        *fast = FALSE;
+        sArenaFrames++;
+        if (sArenaFrames == 60 || (sArenaFrames % 90 == 0 && sAutoShotNum < 40))
+            AutoplayShot("arena");
+        if (sArenaPhase == ARENA_FIGHT && sEnemy.spriteId != SPRITE_NONE)
+        {
+            // close in, attack, keep moving
+            if (DistPx(sAlly.x, sAlly.y, sEnemy.x, sEnemy.y) > 30)
+            {
+                keys |= (sEnemy.x > sAlly.x + FX(4)) ? DPAD_RIGHT : (sEnemy.x < sAlly.x - FX(4)) ? DPAD_LEFT : 0;
+                keys |= (sEnemy.y > sAlly.y + FX(4)) ? DPAD_DOWN : (sEnemy.y < sAlly.y - FX(4)) ? DPAD_UP : 0;
+            }
+            if ((f % 30) < 3)
+                gRtcAutoCombatKeys = sMoveKeyBits[(f / 30) % 4];
+        }
+        else if ((f % 16) < 3)
+        {
+            keys |= A_BUTTON;
+        }
+        return keys;
+    }
+
     if (gMain.callback2 != CB2_Overworld)
     {
         // intro, naming screen, menus: mash A, and START now and then to jump to OK
@@ -2049,6 +3120,23 @@ u16 RtCombat_AutoplayKeys(bool8 *fast)
     {
         gRtCombatDebugRequest = TRUE;
         return 0;
+    }
+
+    if (getenv("RTC_ARENATEST") != NULL && sCombatState == COMBAT_NONE)
+    {
+        static bool8 sArenaTestStarted;
+        if (!sArenaTestStarted)
+        {
+            // a sturdier Mudkip so the test fight lasts
+            u8 level = 16;
+            u32 exp = gExperienceTables[gSpeciesInfo[SPECIES_MUDKIP].growthRate][level];
+            sArenaTestStarted = TRUE;
+            SetMonData(&gPlayerParty[0], MON_DATA_EXP, &exp);
+            CalculateMonStats(&gPlayerParty[0]);
+            sDebugArenaNext = atoi(getenv("RTC_ARENATEST")) % RTC_ARENA_COUNT;
+            gRtCombatArenaDebugRequest = TRUE;
+            return 0;
+        }
     }
 
     if (sCombatState == COMBAT_NONE)

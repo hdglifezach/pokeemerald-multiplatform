@@ -1,5 +1,6 @@
 #include "global.h"
 #include "battle.h"
+#include "rt_combat.h"
 #include "battle_setup.h"
 #include "battle_transition.h"
 #include "main.h"
@@ -455,6 +456,17 @@ static void DoBattlePikeWildBattle(void)
     IncrementGameStat(GAME_STAT_WILD_BATTLES);
     IncrementDailyWildBattles();
     TryUpdateGymLeaderRematchFromWild();
+}
+
+// The opponent's overworld sprite, to stand them in a real-time arena
+static u16 GetOpponentGraphicsId(void)
+{
+    u8 localId = (sTrainerObjectEventLocalId != 0) ? sTrainerObjectEventLocalId : gSpecialVar_LastTalked;
+    u8 objectEventId = GetObjectEventIdByLocalIdAndMap(localId, gSaveBlock1Ptr->location.mapNum, gSaveBlock1Ptr->location.mapGroup);
+
+    if (objectEventId >= OBJECT_EVENTS_COUNT)
+        return 0xFFFF;
+    return gObjectEvents[objectEventId].graphicsId;
 }
 
 static void DoTrainerBattle(void)
@@ -1319,9 +1331,21 @@ void BattleSetup_StartTrainerBattle(void)
     gMain.savedCallback = CB2_EndTrainerBattle;
 
     if (CurrentBattlePyramidLocation() != PYRAMID_LOCATION_NONE || InTrainerHillChallenge())
+    {
         DoBattlePyramidTrainerHillBattle();
+    }
+    else if (RtCombat_TryStartArena(gTrainerBattleOpponent_A, GetTrainerBattleTransition(), GetOpponentGraphicsId()))
+    {
+        // big fights happen in a real-time arena of the opponent's own
+        PlayMapChosenOrBattleBGM(0);
+        IncrementGameStat(GAME_STAT_TOTAL_BATTLES);
+        IncrementGameStat(GAME_STAT_TRAINER_BATTLES);
+        TryUpdateGymLeaderRematchFromTrainer();
+    }
     else
+    {
         DoTrainerBattle();
+    }
 
     ScriptContext_Stop();
 }
