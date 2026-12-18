@@ -1,4 +1,5 @@
 #include "global.h"
+#include "rt_combat.h"
 #include "sprite.h"
 #include "main.h"
 #include "palette.h"
@@ -303,6 +304,7 @@ void ResetSpriteData(void)
     AllocSpriteTiles(0);
     gSpriteCoordOffsetX = 0;
     gSpriteCoordOffsetY = 0;
+    RtCombat_OnSpritesReset();
 }
 
 void AnimateSprites(void)

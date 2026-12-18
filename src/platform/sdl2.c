@@ -35,6 +35,7 @@ bool gVoxelModeEnabled = false;
 #include "gba/flash_internal.h"
 #include "platform/dma.h"
 #include "platform/framedraw.h"
+#include "rt_combat.h"
 
 extern void (*const gIntrTable[])(void);
 
@@ -156,6 +157,7 @@ int main(int argc, char **argv)
 #ifdef __ANDROID__
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
 #endif
+    gRtcAutoplay = (getenv("RTC_AUTOPLAY") != NULL);
 #if defined(NATIVE_LINUX) || defined(_WIN32)
     Uint32 windowFlags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
 #ifdef NATIVE_LINUX
@@ -747,6 +749,9 @@ case KEY_##key:  keyboardKeys &= ~key; break;
 case KEY_##key:  keyboardKeys |= key; break;
 
 static u16 keyboardKeys;
+static u8 sCombatKeyboardKeys;
+char gRtcShotRequest[260];
+bool8 gRtcAutoplay;
 
 #ifdef __ANDROID__
 #define MAX_TOUCH_FINGERS 10
@@ -1056,6 +1061,10 @@ void ProcessEvents(void)
             HANDLE_KEYUP(DPAD_DOWN)
             HANDLE_KEYUP(DPAD_LEFT)
             HANDLE_KEYUP(DPAD_RIGHT)
+            case SDLK_1: sCombatKeyboardKeys &= ~RTC_KEY_LB; break;
+            case SDLK_2: sCombatKeyboardKeys &= ~RTC_KEY_LT; break;
+            case SDLK_3: sCombatKeyboardKeys &= ~RTC_KEY_RB; break;
+            case SDLK_4: sCombatKeyboardKeys &= ~RTC_KEY_RT; break;
             case SDLK_SPACE:
                 if (speedUp)
                 {
@@ -1103,6 +1112,22 @@ void ProcessEvents(void)
                 }
                 break;
 #endif
+            case SDLK_1: sCombatKeyboardKeys |= RTC_KEY_LB; break;
+            case SDLK_2: sCombatKeyboardKeys |= RTC_KEY_LT; break;
+            case SDLK_3: sCombatKeyboardKeys |= RTC_KEY_RB; break;
+            case SDLK_4: sCombatKeyboardKeys |= RTC_KEY_RT; break;
+            case SDLK_F5:
+                gRtCombatDebugRequest = TRUE;
+                break;
+            case SDLK_F12:
+            {
+                static int sShotNum;
+#ifdef _WIN32
+                CreateDirectoryA("screenshots", NULL);
+#endif
+                snprintf(gRtcShotRequest, sizeof(gRtcShotRequest), "screenshots/shot_%03d.bmp", sShotNum++);
+                break;
+            }
             case SDLK_r:
                 if (event.key.keysym.mod & (KMOD_LCTRL | KMOD_RCTRL))
                 {
@@ -1166,7 +1191,8 @@ u16 GetXInputKeys()
         /* Speedup */
         // Note: 'speedup' variable is only (un)set on keyboard input
         double oldTimeScale = timeScale;
-        timeScale = (state.Gamepad.bRightTrigger > 0x80 || speedUp) ? 5.0 : 1.0;
+        // RT is a combat move now (see Platform_GetCombatKeys); only Space fast-forwards
+        timeScale = speedUp ? 5.0 : 1.0;
 
         if (oldTimeScale != timeScale)
         {
@@ -1186,10 +1212,34 @@ u16 GetXInputKeys()
 }
 #endif // _WIN32
 
+u8 Platform_GetCombatKeys(void)
+{
+    u8 keys = sCombatKeyboardKeys | gRtcAutoCombatKeys;
+#ifdef _WIN32
+    XINPUT_STATE state;
+    ZeroMemory(&state, sizeof(XINPUT_STATE));
+    if (XInputGetState(0, &state) == ERROR_SUCCESS)
+    {
+        if (state.Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER)  keys |= RTC_KEY_LB;
+        if (state.Gamepad.bLeftTrigger > 0x80)                      keys |= RTC_KEY_LT;
+        if (state.Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) keys |= RTC_KEY_RB;
+        if (state.Gamepad.bRightTrigger > 0x80)                     keys |= RTC_KEY_RT;
+    }
+#endif
+    return keys;
+}
+
 u16 Platform_GetKeyInput(void)
 {
 #ifdef _WIN32
     u16 gamepadKeys = GetXInputKeys();
+    if (gRtcAutoplay)
+    {
+        bool8 fast;
+        u16 autoKeys = RtCombat_AutoplayKeys(&fast);
+        timeScale = fast ? 5.0 : 1.0;
+        return autoKeys;
+    }
     return gamepadKeys | keyboardKeys;
 #elif defined(__ANDROID__)
     return keyboardKeys | controllerKeys | controllerAxisKeys;
@@ -1219,6 +1269,17 @@ void VDraw(SDL_Texture *texture)
         image[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
     }
     SDL_UpdateTexture(texture, NULL, image, DISPLAY_WIDTH * sizeof(Uint32));
+    if (gRtcShotRequest[0] != ' ')
+    {
+        SDL_Surface *shot = SDL_CreateRGBSurfaceFrom(image, DISPLAY_WIDTH, DISPLAY_HEIGHT, 32, DISPLAY_WIDTH * sizeof(Uint32),
+                                                     0x00FF0000, 0x0000FF00, 0x000000FF, 0);
+        if (shot != NULL)
+        {
+            SDL_SaveBMP(shot, gRtcShotRequest);
+            SDL_FreeSurface(shot);
+        }
+        gRtcShotRequest[0] = ' ';
+    }
     REG_VCOUNT = 161; // prep for being in VBlank period
 }
 

@@ -19,6 +19,7 @@
 #include "constants/abilities.h"
 #include "constants/game_stat.h"
 #include "constants/items.h"
+#include "rt_combat.h"
 #include "constants/layouts.h"
 #include "constants/weather.h"
 
@@ -556,6 +557,9 @@ bool8 StandardWildEncounter(u16 curMetatileBehavior, u16 prevMetatileBehavior)
 
     if (sWildEncountersDisabled == TRUE)
         return FALSE;
+    // one real-time fight at a time
+    if (RtCombat_IsActive())
+        return FALSE;
 
     headerId = GetCurrentMapWildMonHeaderId();
     if (headerId == HEADER_NONE)
@@ -614,6 +618,9 @@ bool8 StandardWildEncounter(u16 curMetatileBehavior, u16 prevMetatileBehavior)
             {
                 if (DoMassOutbreakEncounterTest() == TRUE && SetUpMassOutbreakEncounter(WILD_CHECK_REPEL | WILD_CHECK_KEEN_EYE) == TRUE)
                 {
+                    // fight it on the map instead of the battle screen
+                    if (RtCombat_TryStart())
+                        return FALSE;
                     BattleSetup_StartWildBattle();
                     return TRUE;
                 }
@@ -621,6 +628,8 @@ bool8 StandardWildEncounter(u16 curMetatileBehavior, u16 prevMetatileBehavior)
                 // try a regular wild land encounter
                 if (TryGenerateWildMon(gWildMonHeaders[headerId].landMonsInfo, WILD_AREA_LAND, WILD_CHECK_REPEL | WILD_CHECK_KEEN_EYE) == TRUE)
                 {
+                    if (RtCombat_TryStart())
+                        return FALSE;
                     BattleSetup_StartWildBattle();
                     return TRUE;
                 }
