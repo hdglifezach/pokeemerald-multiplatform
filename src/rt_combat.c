@@ -147,13 +147,16 @@ struct RtcProjectile
     u8 life;
     u16 move;
     u16 tag;
+    bool8 decoy; // part of a spray: just for show
     s32 x, y, vx, vy;
 };
 
 struct RtcFxTag
 {
     u16 tag;
-    u8 size; // 8, 16 or 32
+    u8 size;  // 8, 16 or 32
+    u8 count; // >1 fires a spray (only the first one hits)
+    u8 tileOffset; // frame inside the sheet
 };
 
 bool8 gRtCombatDebugRequest;
@@ -570,6 +573,36 @@ static u8 LoadActorPalette(const u16 *data, u16 tag)
 static struct RtcFxTag GetMoveFx(u16 move)
 {
     struct RtcFxTag fx;
+
+    fx.count = 1;
+    fx.tileOffset = 0;
+    // moves with a look of their own
+    switch (move)
+    {
+    case MOVE_MUD_SLAP:
+    case MOVE_MUD_SHOT:
+    case MOVE_MUD_SPORT:
+    case MOVE_SAND_ATTACK:
+    case MOVE_SAND_TOMB:
+        // three brown clumps (the 16x16 frame of this sheet is a grey splat)
+        fx.tag = ANIM_TAG_MUD_SAND; fx.size = 8; fx.count = 3;
+        return fx;
+    case MOVE_BUBBLE:
+    case MOVE_BUBBLE_BEAM:
+        fx.tag = ANIM_TAG_BUBBLE; fx.size = 16; fx.count = 3;
+        return fx;
+    case MOVE_ABSORB:
+    case MOVE_MEGA_DRAIN:
+    case MOVE_GIGA_DRAIN:
+        fx.tag = ANIM_TAG_ORBS; fx.size = 16;
+        return fx;
+    case MOVE_ROCK_THROW:
+    case MOVE_ROCK_TOMB:
+    case MOVE_ROCK_SLIDE:
+    case MOVE_ANCIENT_POWER:
+        fx.tag = ANIM_TAG_ROCKS; fx.size = 32;
+        return fx;
+    }
     switch (gBattleMoves[move].type)
     {
     case TYPE_FIRE:     fx.tag = ANIM_TAG_SMALL_EMBER;   fx.size = 32; break;
@@ -577,8 +610,8 @@ static struct RtcFxTag GetMoveFx(u16 move)
     case TYPE_ELECTRIC: fx.tag = ANIM_TAG_SPARK_2;       fx.size = 16; break;
     case TYPE_GRASS:    fx.tag = ANIM_TAG_LEAF;          fx.size = 16; break;
     case TYPE_POISON:   fx.tag = ANIM_TAG_POISON_BUBBLE; fx.size = 16; break;
-    case TYPE_ROCK:
-    case TYPE_GROUND:   fx.tag = ANIM_TAG_ROCKS;         fx.size = 32; break;
+    case TYPE_ROCK:     fx.tag = ANIM_TAG_ROCKS;         fx.size = 32; break;
+    case TYPE_GROUND:   fx.tag = ANIM_TAG_MUD_SAND;      fx.size = 8; fx.count = 3; break;
     case TYPE_ICE:      fx.tag = ANIM_TAG_ICE_CRYSTALS;  fx.size = 8;  break;
     case TYPE_GHOST:
     case TYPE_DARK:
@@ -596,28 +629,35 @@ static bool8 LoadFxGfx(u16 tag)
         if (GetSpriteTileStartByTag(tag) == 0xFFFF)
             return FALSE;
     }
-    if (IndexOfSpritePaletteTag(tag) == 0xFF)
-    {
-        LoadCompressedSpritePaletteUsingHeap(&gBattleAnimPaletteTable[GET_TRUE_SPRITE_INDEX(tag)]);
-        if (IndexOfSpritePaletteTag(tag) == 0xFF && FreeIdleSpritePalette())
-            LoadCompressedSpritePaletteUsingHeap(&gBattleAnimPaletteTable[GET_TRUE_SPRITE_INDEX(tag)]);
-        if (IndexOfSpritePaletteTag(tag) == 0xFF)
-            return FALSE;
-        UpdateSpritePaletteWithWeather(IndexOfSpritePaletteTag(tag));
-    }
     return TRUE;
+}
+
+// Effect palettes go through LoadActorPalette: on the map the tagged slots are
+// usually all taken (follower, wild mon, tall grass...), so it may borrow one
+static u8 LoadFxPalette(u16 tag)
+{
+    u16 palette[16];
+    u8 slot = IndexOfSpritePaletteTag(tag);
+
+    if (slot != 0xFF)
+        return slot;
+    LZDecompressWram(gBattleAnimPaletteTable[GET_TRUE_SPRITE_INDEX(tag)].data, palette);
+    return LoadActorPalette(palette, tag);
 }
 
 static u8 CreateFxSprite(u16 tag, u8 size, s32 x, s32 y)
 {
     struct SpriteTemplate template;
-    u8 spriteId;
+    u8 spriteId, palSlot;
 
     if (!LoadFxGfx(tag))
         return SPRITE_NONE;
+    palSlot = LoadFxPalette(tag);
+    if (palSlot == 0xFF)
+        return SPRITE_NONE;
 
     template.tileTag = tag;
-    template.paletteTag = tag;
+    template.paletteTag = TAG_NONE;
     template.oam = (size == 8) ? &sOam8 : (size == 16) ? &sOam16 : &sOam32;
     template.anims = gDummySpriteAnimTable;
     template.images = NULL;
@@ -627,6 +667,7 @@ static u8 CreateFxSprite(u16 tag, u8 size, s32 x, s32 y)
     spriteId = CreateSprite(&template, PX(x), PX(y) - 6, 1);
     if (spriteId == MAX_SPRITES)
         return SPRITE_NONE;
+    gSprites[spriteId].oam.paletteNum = palSlot;
     gSprites[spriteId].coordOffsetEnabled = TRUE;
     gSprites[spriteId].oam.priority = GetFighterOamPriority();
     return spriteId;
@@ -637,6 +678,7 @@ static void FreeFxGfx(void)
     static const u16 sTags[] = {
         ANIM_TAG_SMALL_EMBER, ANIM_TAG_WATER_ORB, ANIM_TAG_SPARK_2, ANIM_TAG_LEAF, ANIM_TAG_POISON_BUBBLE,
         ANIM_TAG_ROCKS, ANIM_TAG_ICE_CRYSTALS, ANIM_TAG_SHADOW_BALL, ANIM_TAG_IMPACT,
+        ANIM_TAG_MUD_SAND, ANIM_TAG_BUBBLE, ANIM_TAG_ORBS,
     };
     u8 i;
     for (i = 0; i < ARRAY_COUNT(sTags); i++)
@@ -872,10 +914,9 @@ static void DestroyProjectile(struct RtcProjectile *p)
     p->active = FALSE;
 }
 
-static void FireProjectile(bool8 fromAlly, struct RtcActor *from, struct RtcActor *to, u16 move)
+static void FireOneProjectile(bool8 fromAlly, struct RtcActor *from, struct RtcActor *to, u16 move, struct RtcFxTag fx, s8 spread)
 {
     u8 i;
-    struct RtcFxTag fx = GetMoveFx(move);
     s32 dist;
 
     for (i = 0; i < MAX_PROJECTILES; i++)
@@ -896,10 +937,28 @@ static void FireProjectile(bool8 fromAlly, struct RtcActor *from, struct RtcActo
     dist = DistPx(from->x, from->y, to->x, to->y);
     if (dist == 0)
         dist = 1;
-    // 3 px per frame
-    sProjectiles[i].vx = (to->x - from->x) * 3 / dist;
-    sProjectiles[i].vy = (to->y - from->y) * 3 / dist;
+    // 3 px per frame, fanned sideways for the extra bits of a spray
+    sProjectiles[i].vx = (to->x - from->x) * 3 / dist - (to->y - from->y) * spread / dist;
+    sProjectiles[i].vy = (to->y - from->y) * 3 / dist + (to->x - from->x) * spread / dist;
+    sProjectiles[i].decoy = (spread != 0);
     sProjectiles[i].spriteId = CreateFxSprite(fx.tag, fx.size, from->x, from->y);
+    if (sProjectiles[i].spriteId != SPRITE_NONE && fx.tileOffset != 0)
+    {
+        gSprites[sProjectiles[i].spriteId].sheetTileStart += fx.tileOffset;
+        gSprites[sProjectiles[i].spriteId].oam.tileNum += fx.tileOffset;
+    }
+}
+
+static void FireProjectile(bool8 fromAlly, struct RtcActor *from, struct RtcActor *to, u16 move)
+{
+    struct RtcFxTag fx = GetMoveFx(move);
+
+    FireOneProjectile(fromAlly, from, to, move, fx, 0);
+    if (fx.count > 1)
+    {
+        FireOneProjectile(fromAlly, from, to, move, fx, 1);
+        FireOneProjectile(fromAlly, from, to, move, fx, -1);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1767,7 +1826,7 @@ static void UpdateProjectiles(void)
         target = p->fromAlly ? &sEnemy : &sAlly;
         // gentle homing so moving targets can still be hit, but not always
         dist = DistPx(p->x, p->y, target->x, target->y);
-        if (dist > 0)
+        if (dist > 0 && !p->decoy)
         {
             p->vx += ((target->x - p->x) * 3 / dist - p->vx) / 8;
             p->vy += ((target->y - p->y) * 3 / dist - p->vy) / 8;
@@ -1783,6 +1842,11 @@ static void UpdateProjectiles(void)
         if (DistPx(p->x, p->y, target->x, target->y) <= HIT_RADIUS - 2)
         {
             u16 move = p->move;
+            if (p->decoy)
+            {
+                DestroyProjectile(p);
+                continue;
+            }
             bool8 fromAlly = p->fromAlly;
             s32 x = p->x, y = p->y;
             DestroyProjectile(p);
@@ -3165,7 +3229,15 @@ u16 RtCombat_AutoplayKeys(bool8 *fast)
         AutoplayShot("appeared");
     if (sAutoCombatFrames % 150 == 75 && sAutoShotNum < 40)
         AutoplayShot("fight");
-    if ((sAutoCombatFrames % 45) < 4)
+    if (getenv("RTC_MOVETEST") != NULL)
+    {
+        // env RTC_MOVETEST=n: only use move n (0-3) and snap it mid-flight
+        if ((sAutoCombatFrames % 45) < 4)
+            gRtcAutoCombatKeys = sMoveKeyBits[atoi(getenv("RTC_MOVETEST")) & 3];
+        if ((sAutoCombatFrames % 45) == 3 && sAutoShotNum < 40)
+            AutoplayShot("move");
+    }
+    else if ((sAutoCombatFrames % 45) < 4)
         gRtcAutoCombatKeys = sMoveKeyBits[(sAutoCombatFrames / 45) % 2 == 0 ? 0 : ((sAutoCombatFrames / 90) % 3) + 1];
     if (sCombatState == COMBAT_FIGHT && sEnemy.spriteId != SPRITE_NONE
      && DistPx(sEnemy.x, sEnemy.y, sAlly.x, sAlly.y) > 40 && (sAutoCombatFrames % 60) < 16)
