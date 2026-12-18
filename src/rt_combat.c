@@ -117,6 +117,10 @@ struct RtcActor
     u8 walkFrame;
     u8 slot;        // 0 = ally, 1 = enemy (picks the sprite tags)
     bool8 usesMini;
+    bool8 usesFmn;  // HGSS-style walking sprite from followers/mon
+    u8 dir;         // DIR_SOUTH/NORTH/WEST/EAST
+    u8 fmnSize;     // 32 or 64
+    u8 shownFrame;
 };
 
 struct RtcProjectile
@@ -231,8 +235,10 @@ static const u8 sText_Dash[] = _("-");
 static const struct OamData sOam8 = {.shape = SPRITE_SHAPE(8x8), .size = SPRITE_SIZE(8x8)};
 static const struct OamData sOam16 = {.shape = SPRITE_SHAPE(16x16), .size = SPRITE_SIZE(16x16)};
 static const struct OamData sOam32 = {.shape = SPRITE_SHAPE(32x32), .size = SPRITE_SIZE(32x32)};
+static const struct OamData sOam64 = {.shape = SPRITE_SHAPE(64x64), .size = SPRITE_SIZE(64x64)};
 
 static void DestroyView(void);
+static void ResetTrail(void);
 static void EndCombat(void);
 
 // ---------------------------------------------------------------------------
@@ -444,6 +450,60 @@ static u16 CalcDamage(struct Pokemon *atk, struct RtcActor *atkActor, struct Pok
 }
 
 // ---------------------------------------------------------------------------
+// Sprite palettes: the overworld leaves only slots 12-15 to tagged palettes and
+// field effects (tall grass, sand...) often hold them, so make room when needed.
+
+static bool8 IsPaletteSlotDrawn(u8 slot)
+{
+    u32 i;
+    for (i = 0; i < MAX_SPRITES; i++)
+    {
+        if (gSprites[i].inUse && gSprites[i].oam.paletteNum == slot)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+// Frees one tagged palette no sprite is drawing with; FALSE if there is none
+static bool8 FreeIdleSpritePalette(void)
+{
+    u8 slot;
+    for (slot = gReservedSpritePaletteCount; slot < 16; slot++)
+    {
+        u16 tag = GetSpritePaletteTagByPaletteNum(slot);
+        if (tag != TAG_NONE && !IsPaletteSlotDrawn(slot))
+        {
+            FreeSpritePaletteByTag(tag);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+// Loads a palette under its tag, making room if the tagged slots are full.
+// As a last resort it borrows an object-event slot no sprite is using
+// (those are untagged, so the caller must set oam.paletteNum itself).
+static u8 LoadActorPalette(const u16 *data, u16 tag)
+{
+    struct SpritePalette palette = {data, tag};
+    u8 slot = LoadSpritePalette(&palette);
+
+    while (slot == 0xFF && FreeIdleSpritePalette())
+        slot = LoadSpritePalette(&palette);
+    if (slot != 0xFF)
+        return slot;
+    for (slot = gReservedSpritePaletteCount - 1; slot > 1; slot--)
+    {
+        if (!IsPaletteSlotDrawn(slot))
+        {
+            LoadPalette(data, OBJ_PLTT_ID(slot), PLTT_SIZE_4BPP);
+            return slot;
+        }
+    }
+    return 0xFF;
+}
+
+// ---------------------------------------------------------------------------
 // Effect sprites (battle animation graphics reused on the map)
 
 static struct RtcFxTag GetMoveFx(u16 move)
@@ -478,6 +538,8 @@ static bool8 LoadFxGfx(u16 tag)
     if (IndexOfSpritePaletteTag(tag) == 0xFF)
     {
         LoadCompressedSpritePaletteUsingHeap(&gBattleAnimPaletteTable[GET_TRUE_SPRITE_INDEX(tag)]);
+        if (IndexOfSpritePaletteTag(tag) == 0xFF && FreeIdleSpritePalette())
+            LoadCompressedSpritePaletteUsingHeap(&gBattleAnimPaletteTable[GET_TRUE_SPRITE_INDEX(tag)]);
         if (IndexOfSpritePaletteTag(tag) == 0xFF)
             return FALSE;
         UpdateSpritePaletteWithWeather(IndexOfSpritePaletteTag(tag));
@@ -574,13 +636,96 @@ static void FireProjectile(bool8 fromAlly, struct RtcActor *from, struct RtcActo
 // ---------------------------------------------------------------------------
 // Mon sprites
 
+// Follower sprite files (followers/mon/NNN.bin, FMN1): "FMN1", width, height,
+// 8 frames, flags, normal + shiny palettes, then the frames as 4bpp tiles in
+// the order up, up, down, down, left, left, right, right.
+#define FMN_HEADER   8
+#define FMN_PALETTES (2 * 16 * 2)
+#define FMN_FRAMES   8
+#define FMN_MAX_SIZE (FMN_HEADER + FMN_PALETTES + FMN_FRAMES * 64 * 64 / 2)
+
+static u8 sFmnFiles[2][FMN_MAX_SIZE];
+
+static bool8 ReadFmnFile(u8 *buf, const char *key)
+{
+    char path[48];
+    FILE *f;
+    size_t size;
+    u8 w, h;
+
+    snprintf(path, sizeof(path), "followers/mon/%s.bin", key);
+    f = fopen(path, "rb");
+    if (f == NULL)
+        return FALSE;
+    size = fread(buf, 1, FMN_MAX_SIZE, f);
+    fclose(f);
+    if (size < FMN_HEADER + FMN_PALETTES || memcmp(buf, "FMN1", 4) != 0 || buf[6] != FMN_FRAMES)
+        return FALSE;
+    w = buf[4];
+    h = buf[5];
+    if (!((w == 32 && h == 32) || (w == 64 && h == 64)))
+        return FALSE;
+    return size >= FMN_HEADER + FMN_PALETTES + FMN_FRAMES * (u32)w * h / 2;
+}
+
+static bool8 LoadFmn(struct RtcActor *actor)
+{
+    u8 *buf = sFmnFiles[actor->slot];
+    u16 national;
+    char key[12];
+
+    if (actor->species == SPECIES_NONE || actor->species >= NUM_SPECIES)
+        return FALSE;
+    national = SpeciesToNationalPokedexNum(actor->species);
+    if (national == 0)
+        return FALSE;
+    if (actor->species == SPECIES_UNOWN && GET_UNOWN_LETTER(actor->personality) != 0)
+    {
+        snprintf(key, sizeof(key), "%03u_%02u", national, (unsigned)GET_UNOWN_LETTER(actor->personality));
+        if (ReadFmnFile(buf, key))
+            goto loaded;
+    }
+    if (GetGenderFromSpeciesAndPersonality(actor->species, actor->personality) == MON_FEMALE)
+    {
+        snprintf(key, sizeof(key), "%03u_f", national);
+        if (ReadFmnFile(buf, key))
+            goto loaded;
+    }
+    snprintf(key, sizeof(key), "%03u", national);
+    if (!ReadFmnFile(buf, key))
+        return FALSE;
+loaded:
+    actor->fmnSize = buf[4];
+    return TRUE;
+}
+
+static u8 FmnFrameFor(struct RtcActor *actor)
+{
+    u8 base;
+    switch (actor->dir)
+    {
+    case DIR_NORTH: base = 0; break;
+    case DIR_WEST:  base = 4; break;
+    case DIR_EAST:  base = 6; break;
+    default:        base = 2; break;
+    }
+    // two frames a direction, both shown while walking
+    return base + (actor->moving ? ((actor->walkFrame >> 3) & 1) : 0);
+}
+
+static const u8 *FmnFrameData(struct RtcActor *actor, u8 frame)
+{
+    u32 frameBytes = (u32)actor->fmnSize * actor->fmnSize / 2;
+    return sFmnFiles[actor->slot] + FMN_HEADER + FMN_PALETTES + frame * frameBytes;
+}
+
 #define MINI_TAG_BASE 0x5200
 
 static void DestroyActorSprite(struct RtcActor *actor)
 {
     if (actor->spriteId != SPRITE_NONE)
     {
-        if (actor->usesMini)
+        if (actor->usesMini || actor->usesFmn)
         {
             u16 tag = MINI_TAG_BASE + actor->slot;
             DestroySprite(&gSprites[actor->spriteId]);
@@ -595,37 +740,51 @@ static void DestroyActorSprite(struct RtcActor *actor)
     actor->spriteId = SPRITE_NONE;
 }
 
-// Real-colour 32x32 sprite made from the battle art (tools/rt_minisprites.py)
-static u8 CreateMiniSprite(struct RtcActor *actor)
+static u8 CreateTaggedSprite(struct RtcActor *actor, const void *gfx, u16 gfxSize, const u16 *pal, const struct OamData *oam)
 {
     u16 tag = MINI_TAG_BASE + actor->slot;
-    struct SpriteSheet sheet = {sMiniSprites[actor->species].gfx, 32 * 32 / 2, tag};
-    struct SpritePalette palette = {sMiniSprites[actor->species].pal, tag};
+    struct SpriteSheet sheet = {gfx, gfxSize, tag};
     struct SpriteTemplate template = {
         .tileTag = tag,
-        .paletteTag = tag,
-        .oam = &sOam32,
+        .paletteTag = TAG_NONE,
+        .oam = oam,
         .anims = gDummySpriteAnimTable,
         .images = NULL,
         .affineAnims = gDummySpriteAffineAnimTable,
         .callback = SpriteCallbackDummy,
     };
 
+    u8 spriteId, palSlot;
+
     FreeSpriteTilesByTag(tag);
     FreeSpritePaletteByTag(tag);
     LoadSpriteSheet(&sheet);
-    LoadSpritePalette(&palette);
-    return CreateSprite(&template, PX(actor->x), PX(actor->y), 3);
+    palSlot = LoadActorPalette(pal, tag);
+    spriteId = CreateSprite(&template, PX(actor->x), PX(actor->y), 3);
+    if (spriteId != MAX_SPRITES && palSlot != 0xFF)
+        gSprites[spriteId].oam.paletteNum = palSlot;
+    return spriteId;
 }
 
 static void CreateActorSprite(struct RtcActor *actor)
 {
     u8 spriteId;
+    struct Pokemon *mon = (actor->slot == 0) ? GetAllyMon() : &sEnemyMon;
 
-    actor->usesMini = (actor->species < NUM_SPECIES && sMiniSprites[actor->species].gfx != NULL);
-    if (actor->usesMini)
+    actor->usesFmn = LoadFmn(actor);
+    actor->usesMini = !actor->usesFmn && actor->species < NUM_SPECIES && sMiniSprites[actor->species].gfx != NULL;
+    if (actor->usesFmn)
     {
-        spriteId = CreateMiniSprite(actor);
+        // the overworld walking sprite, with its shiny palette when it is one
+        const u16 *pal = (const u16 *)(sFmnFiles[actor->slot] + FMN_HEADER + ((mon != NULL && IsMonShiny(mon)) ? 32 : 0));
+        actor->shownFrame = FmnFrameFor(actor);
+        spriteId = CreateTaggedSprite(actor, FmnFrameData(actor, actor->shownFrame), actor->fmnSize * actor->fmnSize / 2, pal,
+                                      actor->fmnSize == 64 ? &sOam64 : &sOam32);
+    }
+    else if (actor->usesMini)
+    {
+        // real-colour 32x32 sprite made from the battle art (tools/rt_minisprites.py)
+        spriteId = CreateTaggedSprite(actor, sMiniSprites[actor->species].gfx, 32 * 32 / 2, sMiniSprites[actor->species].pal, &sOam32);
     }
     else
     {
@@ -642,6 +801,19 @@ static void CreateActorSprite(struct RtcActor *actor)
     actor->spriteId = spriteId;
 }
 
+// Faces the way (dx, dy) points
+static void FaceToward(struct RtcActor *actor, s32 dx, s32 dy)
+{
+    if (dx == 0 && dy == 0)
+        return;
+    if ((dx < 0 ? -dx : dx) > (dy < 0 ? -dy : dy))
+        actor->dir = (dx > 0) ? DIR_EAST : DIR_WEST;
+    else
+        actor->dir = (dy > 0) ? DIR_SOUTH : DIR_NORTH;
+    if (dx != 0)
+        actor->faceRight = (dx > 0);
+}
+
 static void SyncActorSprite(struct RtcActor *actor, bool8 visible)
 {
     struct Sprite *sprite, *player = GetPlayerSprite();
@@ -654,6 +826,19 @@ static void SyncActorSprite(struct RtcActor *actor, bool8 visible)
     sprite->y = PX(actor->y);
     sprite->x2 = 0;
     sprite->y2 = 0;
+    if (actor->usesFmn)
+    {
+        u8 frame = FmnFrameFor(actor);
+        if (actor->fmnSize == 64)
+            sprite->y -= 16; // keep the feet on the same tile as a 32x32 one
+        if (frame != actor->shownFrame)
+        {
+            u16 tileStart = GetSpriteTileStartByTag(MINI_TAG_BASE + actor->slot);
+            if (tileStart != 0xFFFF)
+                CpuCopy16(FmnFrameData(actor, frame), (u8 *)OBJ_VRAM0 + tileStart * TILE_SIZE_4BPP, actor->fmnSize * actor->fmnSize / 2);
+            actor->shownFrame = frame;
+        }
+    }
     if (actor->lungeTimer != 0)
     {
         // out and back: peak at the middle of the lunge
@@ -663,7 +848,7 @@ static void SyncActorSprite(struct RtcActor *actor, bool8 visible)
     }
     if (!actor->moving && actor->usesMini && actor->lungeTimer == 0)
         sprite->y2 += ((gMain.vblankCounter1 >> 4) & 1) ? -1 : 0;
-    if (actor->moving && actor->lungeTimer == 0)
+    if (actor->moving && actor->lungeTimer == 0 && !actor->usesFmn)
     {
         // little hop while walking: the icons only have a 2-frame idle bob
         static const s8 sHop[8] = {0, -1, -2, -3, -3, -2, -1, 0};
@@ -671,8 +856,9 @@ static void SyncActorSprite(struct RtcActor *actor, bool8 visible)
     }
     sprite->oam.priority = player->oam.priority;
     sprite->subpriority = (sprite->y + sprite->y2 >= player->y) ? player->subpriority - 1 : player->subpriority + 1;
-    sprite->hFlip = actor->faceRight;
-    sprite->oam.matrixNum = actor->faceRight ? ST_OAM_HFLIP : 0;
+    // walking sprites have real left/right frames; the others are flipped
+    sprite->hFlip = actor->usesFmn ? FALSE : actor->faceRight;
+    sprite->oam.matrixNum = sprite->hFlip ? ST_OAM_HFLIP : 0;
     sprite->invisible = !visible || player->invisible || (actor->hurtTimer & 2);
 }
 
@@ -913,6 +1099,7 @@ void RtCombat_OnSpritesReset(void)
     }
     sViewBuilt = FALSE;
     sAllyPlaced = FALSE;
+    ResetTrail();
 }
 
 static void BuildView(void)
@@ -956,11 +1143,65 @@ static void RefreshAlly(void)
         CreateActorSprite(&sAlly);
 }
 
+// The follower walks the player's own path one tile behind, like in HGSS
+#define TRAIL_LEN 64
+
+static s32 sTrailX[TRAIL_LEN], sTrailY[TRAIL_LEN];
+static u8 sTrailHead, sTrailCount;
+
+static void ResetTrail(void)
+{
+    sTrailCount = 0;
+}
+
+static void RecordTrail(s32 x, s32 y)
+{
+    if (sTrailCount != 0)
+    {
+        s32 lx = sTrailX[sTrailHead], ly = sTrailY[sTrailHead];
+        if (lx == x && ly == y)
+            return;
+        // a jump (map connection, warp) breaks the path
+        if (DistPx(lx, ly, x, y) > 24)
+            sTrailCount = 0;
+    }
+    sTrailHead = (sTrailHead + 1) % TRAIL_LEN;
+    sTrailX[sTrailHead] = x;
+    sTrailY[sTrailHead] = y;
+    if (sTrailCount < TRAIL_LEN)
+        sTrailCount++;
+}
+
+// The point FOLLOW_DIST pixels back along the trail; FALSE if it is too short
+static bool8 GetTrailPoint(s32 *x, s32 *y)
+{
+    s32 walked = 0;
+    u8 i, idx = sTrailHead;
+
+    for (i = 1; i < sTrailCount; i++)
+    {
+        u8 prev = (idx + TRAIL_LEN - 1) % TRAIL_LEN;
+        walked += DistPx(sTrailX[idx], sTrailY[idx], sTrailX[prev], sTrailY[prev]);
+        idx = prev;
+        if (walked >= FOLLOW_DIST)
+        {
+            *x = sTrailX[idx];
+            *y = sTrailY[idx];
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static void GetFollowTarget(s32 *x, s32 *y)
 {
     struct Sprite *player = GetPlayerSprite();
     s32 px = FX(player->x), py = FX(player->y);
 
+    RecordTrail(px, py);
+    if (GetTrailPoint(x, y))
+        return;
+    // no path yet: stand behind the player
     switch (gObjectEvents[gPlayerAvatar.objectEventId].facingDirection)
     {
     case DIR_NORTH: py += FX(FOLLOW_DIST); break;
@@ -974,33 +1215,33 @@ static void GetFollowTarget(s32 *x, s32 *y)
 
 static void UpdateAllyMovement(void)
 {
-    s32 tx, ty, oldX = sAlly.x;
-    s32 dist;
+    s32 tx, ty, oldX = sAlly.x, oldY = sAlly.y;
 
     GetFollowTarget(&tx, &ty);
-    dist = DistPx(sAlly.x, sAlly.y, tx, ty);
-    if (!sAllyPlaced || dist > TELEPORT_DIST)
+    if (!sAllyPlaced || DistPx(sAlly.x, sAlly.y, tx, ty) > TELEPORT_DIST)
     {
         sAlly.x = tx;
         sAlly.y = ty;
+        sAlly.dir = gObjectEvents[gPlayerAvatar.objectEventId].facingDirection;
         sAllyPlaced = TRUE;
+        sAlly.moving = FALSE;
         return;
     }
     if (sAlly.lungeTimer != 0)
         return;
-    // ease toward the spot behind the player
-    if (dist > 1)
-        StepToward(&sAlly.x, &sAlly.y, tx, ty, min(FX(3), max(FX(1), FX(dist) / 6)));
+    // the trail point moves at the player's speed, so just step onto it
+    StepToward(&sAlly.x, &sAlly.y, tx, ty, FX(4));
 
-    sAlly.moving = (DistPx(sAlly.x, sAlly.y, tx, ty) > 2);
+    sAlly.moving = (sAlly.x != oldX || sAlly.y != oldY);
     if (sAlly.moving)
+    {
         sAlly.walkFrame++;
-    if (sCombatState != COMBAT_NONE && sEnemy.spriteId != SPRITE_NONE)
-        sAlly.faceRight = (sEnemy.x > sAlly.x);
-    else if (sAlly.x - oldX > 2)
-        sAlly.faceRight = TRUE;
-    else if (oldX - sAlly.x > 2)
-        sAlly.faceRight = FALSE;
+        FaceToward(&sAlly, sAlly.x - oldX, sAlly.y - oldY);
+    }
+    else if (sCombatState != COMBAT_NONE && sEnemy.spriteId != SPRITE_NONE)
+    {
+        FaceToward(&sAlly, sEnemy.x - sAlly.x, sEnemy.y - sAlly.y);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1153,7 +1394,7 @@ static void StartLunge(struct RtcActor *actor, struct RtcActor *target, u16 move
     actor->lungeTimer = LUNGE_FRAMES;
     actor->lungeMove = move;
     actor->lungeResolved = FALSE;
-    actor->faceRight = (target->x > actor->x);
+    FaceToward(actor, target->x - actor->x, target->y - actor->y);
 }
 
 static void UseMove(bool8 fromAlly, u16 move)
@@ -1290,8 +1531,7 @@ static void MoveEnemy(s32 tx, s32 ty, s32 speed)
     sEnemy.moving = TRUE;
     sEnemy.walkFrame++;
     StepToward(&nx, &ny, tx, ty, speed);
-    if (nx != sEnemy.x)
-        sEnemy.faceRight = (nx > sEnemy.x);
+    FaceToward(&sEnemy, nx - sEnemy.x, ny - sEnemy.y);
     // slide along walls
     if (IsPointWalkable(nx, ny))
     {
@@ -1343,7 +1583,7 @@ static void UpdateEnemyAi(void)
         if (distAlly > ENEMY_REACH - 4)
             MoveEnemy(sAlly.x, sAlly.y, speed);
         else
-            sEnemy.faceRight = (sAlly.x > sEnemy.x);
+            FaceToward(&sEnemy, sAlly.x - sEnemy.x, sAlly.y - sEnemy.y);
         if (sEnemyCooldown == 0 && distAlly <= ENEMY_REACH + 40)
         {
             u16 move = PickEnemyMove();
@@ -1413,7 +1653,7 @@ static void BeginCombat(void)
     sEnemy.y = sHomeY = sWanderY = y;
     sEnemy.species = GetMonData(&sEnemyMon, MON_DATA_SPECIES);
     sEnemy.personality = GetMonData(&sEnemyMon, MON_DATA_PERSONALITY);
-    sEnemy.faceRight = (sEnemy.x < sAlly.x);
+    FaceToward(&sEnemy, sAlly.x - sEnemy.x, sAlly.y - sEnemy.y);
     sEnemy.hurtTimer = 0;
     sEnemy.lungeTimer = 0;
     sEnemy.atkStage = sEnemy.defStage = 0;
@@ -1820,6 +2060,8 @@ u16 RtCombat_AutoplayKeys(bool8 *fast)
         }
         // pace back and forth in the grass until something jumps out
         keys |= ((f / 40) & 1) ? DPAD_LEFT : DPAD_RIGHT;
+        if ((f % 300) == 150 && sAutoShotNum < 40)
+            AutoplayShot("walk");
         return keys;
     }
 
